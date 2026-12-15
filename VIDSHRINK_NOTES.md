@@ -1086,5 +1086,24 @@ then left as they are with the reason (`DROPPED_COPY`), in one save. One
 `dropped_copies` event tells the GUI and the CLI how many. A file missing for
 any other reason still fails as before.
 
-**Next.** Copy such files back from the phone during the run, so that they
-really are judged again under the new settings.
+**Then, copied back** (same day). At the start of a run, with the phone
+connected (`Runner._plan_dropped_copies`), such files wait.
+- **The copy.** Each slot copies its own file back when its turn comes
+  (`_copy_from_phone`), so the photo slots copy several at once.
+  - It runs `adb pull -a` into a hidden `.part`, through `_run_tracked`, so
+    Pause and Stop work as for an encode. A Stop puts the file back to wait.
+  - The size is checked against the manifest and the date set, then the file
+    is renamed into place.
+- **The manifest** records the files copied back in one write at the end of
+  the run (`phonesync.mark_copied_again`). A crash before that write only
+  leaves them marked dropped, so they are not cleaned up automatically.
+- **Without the phone** they are left as they are, as above, and copied the
+  next time.
+- **Tested on the phone** (a test folder, 8 synthetic photos left as they are,
+  their copies dropped, then Change format):
+  - 7 were copied back and encoded in 3.5 s;
+  - the one removed from the phone failed with adb's "No such file or
+    directory";
+  - the manifest marked the 7 as here again, with the phone's sizes and dates;
+  - no `.part` was left;
+  - without the phone, all were left as they are, said once.

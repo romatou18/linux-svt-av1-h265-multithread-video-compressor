@@ -276,6 +276,21 @@ def save_manifest(local, man):
     os.replace(tmp, p)
 
 
+def mark_copied_again(local, rels):
+    """Files whose copy here was dropped (local: False) and that were copied
+    back from the phone (by a batch run): the manifest records them as here
+    again, in one write."""
+    with _busy(local):
+        man = load_manifest(local)
+        if not man:
+            return
+        for rel in rels:
+            m = man["files"].get(rel)
+            if m is not None:
+                m.pop("local", None)
+        save_manifest(local, man)
+
+
 def _local(local, rel):
     return os.path.join(local, *rel.split("/"))
 

@@ -1650,7 +1650,9 @@ def describe_settings(s, job=None):
 
 SOURCE_GONE = "source file is gone"
 DROPPED_COPY = ("its copy on this computer was dropped once the batch was done with it (the "
-                "original is on the phone): copy it again from the phone to redo it")
+                "original is on the phone); it is copied again when the batch runs with the "
+                "phone connected")
+PHONE_COPY_TIMEOUT_SECONDS = 600   # one file copied back from the phone during a run
 
 
 def import_old_batches():
@@ -1893,15 +1895,22 @@ class Job:
                 pass
         ledger.mark_deleted(self.id)       # no longer listed; its history stays
 
-    def dropped_local_copies(self):
+    def phone_copy_manifest(self):
+        """The manifest of this phone batch's copy folder (phonesync), or None."""
+        if not self.data.get("phone"):
+            return None
+        import phonesync                       # lazy: phonesync imports this module
+        return phonesync.load_manifest(self.data["source_root"])
+
+    def dropped_local_copies(self, man=None):
         """The rels of this phone batch's files whose copy on this computer was
         dropped on purpose (sent back to the phone, or left as it is, then
         deleted here: the phone copy's manifest says local: False) and is not
-        here now. One read of the manifest; empty for a computer batch."""
+        here now. One read of the manifest (or man, already read); empty for a
+        computer batch."""
         if not self.data.get("phone"):
             return set()
-        import phonesync                       # lazy: phonesync imports this module
-        man = phonesync.load_manifest(self.data["source_root"]) or {}
+        man = man if man is not None else (self.phone_copy_manifest() or {})
         files = man.get("files") or {}
         return {it["rel"] for it in self.items if not it["applied"]
                 and (files.get(it["rel"]) or {}).get("local") is False
@@ -2069,6 +2078,7 @@ class Runner:
         self.threads = cpulimit.resolve(threads if threads is not None
                                         else job.settings.get("cpu_threads"))
         self._stop = threading.Event()
+        self._fetch, self._fetched, self._fetch_from = {}, set(), None   # _plan_dropped_copies
         self._paused = threading.Event()
         self._wake = threading.Event()
         self._procs = set()             # every live child: encodes, VMAF, checks
@@ -2193,7 +2203,7 @@ class Runner:
     def _run(self):
         job = self.job
         job.recover()
-        self._leave_dropped_copies()
+        self._plan_dropped_copies()
         for it in hold_unplayable(job):
             self.on_event({"type": "item_held", "rel": it["rel"], "why": it["flag"]})
         todo = [it for it in job.items if it["status"] == "pending" and not it["applied"]]
@@ -2215,34 +2225,108 @@ class Runner:
         numbers = {id(it): n for n, it in enumerate(photos + videos, 1)}   # the order they run
         stages = [(name, items, w) for name, items, w in
                   (("photos", photos, p_workers), ("videos", videos, v_workers)) if items]
-        for k, (name, items, workers) in enumerate(stages, 1):
-            if self._stop.is_set():
-                break
-            self._stage(name, items, workers, numbers, len(todo), k, len(stages))
+        try:
+            for k, (name, items, workers) in enumerate(stages, 1):
+                if self._stop.is_set():
+                    break
+                self._stage(name, items, workers, numbers, len(todo), k, len(stages))
+        finally:
+            self._record_copied_again()
         job.flush()
         stopped = self._stop.is_set()
         self.on_event({"type": "stopped" if stopped else "finished",
                        "counts": job.counts()})
 
-    def _leave_dropped_copies(self):
+    def _plan_dropped_copies(self):
         """A phone batch's files whose copy here was dropped (after Apply, or once
-        left as they are) cannot be encoded until copied back from the phone.
-        Waiting ones, and those that failed for it, are left as they are with
-        the reason (DROPPED_COPY), instead of failing one by one. Happens after
-        "Change format" re-queued them."""
+        left as they are) and that must be encoded again: waiting ones, those
+        that failed for it, and those left as they are for it before (a
+        "Change format" re-queues them; see DROPPED_COPY).
+
+        Phone connected: they wait, and each is copied back from the phone when
+        its turn comes (_copy_from_phone: the slots copy in parallel), then
+        encoded. Not connected: they are left as they are, with the reason,
+        and are copied the next time the batch runs with the phone. The
+        manifest is read once here and written once at the end of the run."""
         job = self.job
-        dropped = job.dropped_local_copies()
-        left = []
+        self._fetch, self._fetched, self._fetch_from = {}, set(), None
+        man = job.phone_copy_manifest()
+        dropped = job.dropped_local_copies(man or {})
+        todo = [it for it in job.items if it["rel"] in dropped and (
+            it["status"] == "pending"
+            or (it["status"] == "failed" and it.get("error") == SOURCE_GONE)
+            or (it["status"] == "skipped" and it.get("keep") == DROPPED_COPY))]
+        if not todo:
+            return
+        import phonesync                       # lazy: phonesync imports this module
+        phone = phonesync.Phone(man["serial"], man.get("model", ""))
+        connected = phone.connected()
+        changed = []
         with job.lock:
-            for it in job.items:
-                if it["rel"] in dropped and (it["status"] == "pending" or (
-                        it["status"] == "failed" and it.get("error") == SOURCE_GONE)):
+            for it in todo:
+                if connected and it["status"] != "pending":
+                    it.update(status="pending", error=None)
+                    it.pop("keep", None)
+                elif not connected and it["status"] != "skipped":
                     it.update(status="skipped", keep=DROPPED_COPY, error=None)
-                    job.mark_changed(it)
-                    left.append(it["rel"])
-        if left:
+                else:
+                    continue
+                job.mark_changed(it)
+                changed.append(it["rel"])
+        if changed:
             job.save(only_changed=True)
-            self.on_event({"type": "dropped_copies", "rels": left, "why": DROPPED_COPY})
+        if connected:
+            self._fetch = {it["rel"]: man["files"][it["rel"]] for it in todo}
+            self._fetch_from = (phone, man["remote_root"])
+            self.on_event({"type": "dropped_copies", "rels": [it["rel"] for it in todo],
+                           "why": "their copies here were dropped; each is copied again from "
+                                  "the phone when its turn comes", "copying": True})
+        elif changed:
+            self.on_event({"type": "dropped_copies", "rels": changed,
+                           "why": DROPPED_COPY + " (the phone is not connected now)",
+                           "copying": False})
+
+    def _copy_from_phone(self, it, slot):
+        """Copy back from the phone a file whose copy here was dropped: into a
+        hidden .part, its size checked against the manifest, its date set, then
+        renamed into place. Stoppable and pausable like an encode. Returns None,
+        or why it could not."""
+        import phonesync                       # lazy: phonesync imports this module
+        phone, remote_root = self._fetch_from
+        m = self._fetch[it["rel"]]
+        dst = self.job.src_path(it)
+        part = os.path.join(os.path.dirname(dst), "." + os.path.basename(dst) + ".part")
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        work = self._work(it)
+        self._progress(it, slot, 0.0, work, 0.0, None, step="copying it from the phone")
+        try:
+            r = self._run_tracked([phonesync.adb_path(), "-s", phone.serial, "pull", "-a",
+                                   f"{remote_root}/{it['rel']}", part],
+                                  timeout=PHONE_COPY_TIMEOUT_SECONDS)
+            why = None if r.returncode == 0 else (r.stderr or "").strip()[:200] or "adb failed"
+        except subprocess.TimeoutExpired:
+            why = f"no answer from the phone in {PHONE_COPY_TIMEOUT_SECONDS} s"
+        got = os.path.getsize(part) if os.path.exists(part) else -1
+        if why is None and got != m["size"]:
+            why = f"got {got} of {m['size']} bytes"
+        if why is not None or self._stop.is_set():
+            if os.path.exists(part):
+                os.unlink(part)
+            return why or "stopped"
+        os.utime(part, (m["mtime"], m["mtime"]))
+        os.replace(part, dst)
+        with self._plock:
+            self._fetched.add(it["rel"])
+        return None
+
+    def _record_copied_again(self):
+        """The files copied back from the phone have a copy here again: one write
+        of the manifest for the whole run (a crash before it only leaves them
+        marked dropped, so they are not cleaned up automatically)."""
+        if not self._fetched:
+            return
+        import phonesync                       # lazy: phonesync imports this module
+        phonesync.mark_copied_again(self.job.data["source_root"], self._fetched)
 
     @staticmethod
     def _work(it):
@@ -2334,6 +2418,12 @@ class Runner:
     def _encode(self, it, slot):
         job = self.job
         src = job.src_path(it)
+        if not os.path.exists(src) and it["rel"] in self._fetch:
+            why = self._copy_from_phone(it, slot)
+            if why == "stopped":
+                return self._set(it, status="pending")
+            if why:
+                return self._fail(it, f"could not copy it again from the phone: {why}", slot)
         if not os.path.exists(src):
             return self._fail(it, SOURCE_GONE, slot)
         st = os.stat(src)
@@ -2563,6 +2653,12 @@ class Runner:
         recompressed (motion photo...), or the result did not save enough."""
         job = self.job
         src = job.src_path(it)
+        if not os.path.exists(src) and it["rel"] in self._fetch:
+            why = self._copy_from_phone(it, slot)
+            if why == "stopped":
+                return self._set(it, status="pending")
+            if why:
+                return self._fail(it, f"could not copy it again from the phone: {why}", slot)
         if not os.path.exists(src):
             return self._fail(it, SOURCE_GONE, slot)
         st = os.stat(src)

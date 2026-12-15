@@ -1076,9 +1076,14 @@ Local copies are cleaned up as you go:
   and so is the untouched copy of an original you kept. What did not reach the
   phone stays until it is sent.
 - **Change format** may queue such a file again (new photo settings judge every
-  photo again). Its copy here is gone, so the next run leaves it as it is,
-  saying why ("its copy on this computer was dropped…"), instead of failing it
-  with "source file is gone". Files missing for any other reason still fail.
+  photo again), but its copy here is gone. With the phone connected, each one
+  is copied back from the phone when its turn comes in the run (each photo
+  slot copies its own, so several at once), then encoded. The copy folder's
+  manifest records them as here again, in one write at the end of the run.
+  Without the phone, they are left as they are, saying why, and copied the
+  next time the batch runs with the phone. A file gone from the phone fails
+  with adb's reason. Files missing for any other reason still fail with
+  "source file is gone".
 - Deleting a batch deletes its local copy too, unless another batch uses it.
   It warns first if results applied here never reached the phone.
 - Every local copy is recorded when copying starts, in
