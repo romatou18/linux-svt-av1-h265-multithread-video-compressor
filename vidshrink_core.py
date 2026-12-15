@@ -127,6 +127,7 @@ def human(n):
 
 
 def hms(secs):
+    """'4:07', or '1:04:07' from an hour: durations and time left, everywhere."""
     secs = int(secs or 0)
     h, rem = divmod(secs, 3600)
     m, s = divmod(rem, 60)
@@ -278,10 +279,15 @@ def _int(v):
 
 # Why a file is not in the list. Every examined file gets exactly one of these, so a
 # scan's result can be accounted for -- a silent drop is what made results vary.
+MIN_VIDEO_DURATION = 0.3      # s: shorter is a still image or a stub with a video name
+PROBE_TIMEOUT = 120           # s for ffprobe on one file...
+PROBE_RETRY_TIMEOUT = 300     # ...and for its one slow retry (a busy USB disk or phone mount)
+TOOL_CHECK_TIMEOUT = 600      # s for a whole-file ffprobe/ffmpeg pass (packet counts, decode)
+MTIME_SLACK = 2               # s: FAT and exFAT keep times to 2 s; more = the file changed
 REJECT_REASONS = {
     "not_media": "not recognised as media (other content, or badly damaged)",
     "no_video": "media without a video stream (audio only, or cover art only)",
-    "too_short": "too short (under 0.3 s: a still image or a stub)",
+    "too_short": f"too short (under {MIN_VIDEO_DURATION:g} s: a still image or a stub)",
     "unreadable": "could not be read (I/O error, permission, timeout)",
 }
 # ffprobe messages that mean "this is not (intact) media", as opposed to a read failure
@@ -315,7 +321,7 @@ def probe(path, root=None):
     return probe_ex(path, root)[0]
 
 
-def probe_ex(path, root=None, timeout=120):
+def probe_ex(path, root=None, timeout=PROBE_TIMEOUT):
     """(info, None) for a video, else (None, (reason, detail)) with a REJECT_REASONS key.
 
     Extensions lie: on this machine '.mod' matched 2,795 Go module files and
@@ -348,7 +354,7 @@ def probe_ex(path, root=None, timeout=120):
         duration = float(fmt.get("duration") or video.get("duration") or 0)
     except ValueError:
         duration = 0.0
-    if duration < 0.3:
+    if duration < MIN_VIDEO_DURATION:
         return None, ("too_short", f"{duration:.2f} s")   # a still image with a video name
     try:
         st = os.stat(path)
@@ -404,8 +410,81 @@ def probe_ex(path, root=None, timeout=120):
     }, None
 
 
+# ---- a choice of subfolders: None (everything), or [[dir, deep], ...] with dir
+# relative to the top folder ('/', "" = the top folder itself). deep: the folder
+# and everything below it; not deep: only the files directly in it.
+
+def norm_only(only):
+    """A subfolder choice in its stored form, or None for everything."""
+    if not only:
+        return None
+    out = set()
+    for e in only:
+        d, deep = (e, True) if isinstance(e, str) else (e[0], bool(e[1]))
+        d = d.replace("\\", "/").strip("/")
+        d = "" if d in (".", "") else d
+        out.add((d, deep))
+    if ("", True) in out:
+        return None
+    # A folder already inside a deep one adds nothing.
+    deep_dirs = [d for d, deep in out if deep]
+    keep = [(d, deep) for d, deep in out
+            if not any(d != x and (x == "" or d.startswith(x + "/")) for x in deep_dirs)
+            and not (not deep and (d, True) in out)]
+    return [list(e) for e in sorted(keep)] or None
+
+
+def selected(rel, only):
+    """Whether a file (rel path, '/') is in the choice."""
+    if not only:
+        return True
+    d = rel.rsplit("/", 1)[0] if "/" in rel else ""
+    return any(d == x or (deep and d.startswith(x + "/")) for x, deep in only)
+
+
+def descend(rel_dir, only):
+    """Whether a walk has to enter rel_dir to reach chosen files."""
+    if not only or rel_dir == "":
+        return True
+    return any(rel_dir == x or (deep and rel_dir.startswith(x + "/"))
+               or x.startswith(rel_dir + "/") for x, deep in only)
+
+
+def only_text(only, limit=3):
+    """'Camera, Screenshots and 2 more' for a choice, or "" for everything."""
+    if not only:
+        return ""
+    names = [(x or "(this folder)") + ("" if deep else " (its own files)") for x, deep in only]
+    return ", ".join(names[:limit]) + (f" and {len(names) - limit} more" if len(names) > limit
+                                       else "")
+
+
+def list_media_files(root, exts=None, recursive=True, cancel=None):
+    """{rel: (size, mtime)} for the files a scan would examine (not hidden, of
+    these types), without opening any: what the subfolder chooser shows."""
+    exts = tuple(e.lower() for e in (exts or MEDIA_EXTS))
+    root = os.path.abspath(root)
+    out = {}
+    for dirpath, dirnames, names in os.walk(root):
+        if cancel and cancel.is_set():
+            break
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        rd = os.path.relpath(dirpath, root).replace(os.sep, "/")
+        rd = "" if rd == "." else rd + "/"
+        for n in names:
+            if not n.startswith(".") and n.lower().endswith(exts):
+                try:
+                    st = os.stat(os.path.join(dirpath, n))
+                except OSError:
+                    continue
+                out[rd + n] = (st.st_size, int(st.st_mtime))
+        if not recursive:
+            break
+    return out
+
+
 def scan(root, recursive=True, progress=None, cancel=None, workers=8, skip_dirs=(),
-         exts=VIDEO_EXTS, min_size=0, report=None, photo_min_size=None):
+         exts=VIDEO_EXTS, min_size=0, report=None, photo_min_size=None, only=None):
     """Probe the files under root that match the criteria.
 
     Examined: not hidden, extension in exts, at least min_size bytes (photos:
@@ -414,25 +493,31 @@ def scan(root, recursive=True, progress=None, cancel=None, workers=8, skip_dirs=
     files that could not be read are retried once, one at a time, with a longer
     timeout (a busy USB disk or phone mount times out under parallel load).
     progress(done, total, rel) runs on worker threads; cancel is a threading.Event.
+    only: a choice of subfolders (norm_only); the rest is not even listed.
     """
     root = os.path.abspath(root)
+    only = norm_only(only) if recursive else None
     skip = {os.path.abspath(d) for d in skip_dirs}
     exts = tuple(e.lower() for e in exts)
     rep = report if report is not None else {}
     rep.update(root=root, recursive=recursive, exts=list(exts), min_size=min_size,
-               photo_min_size=photo_min_size,
+               photo_min_size=photo_min_size, only=only,
                examined=0, small=0, other_type=0, hidden=0, hidden_dirs=0,
                rejected=[], cancelled=False, retried=0)
     paths = []
     for dirpath, dirnames, names in os.walk(root):
+        rd = os.path.relpath(dirpath, root).replace(os.sep, "/")
+        rd = "" if rd == "." else rd
         # Dot-directories hold our own staging (.vidshrink) and app junk.
         keep = []
         for d in sorted(dirnames):
             if d.startswith(".") or os.path.abspath(os.path.join(dirpath, d)) in skip:
                 rep["hidden_dirs"] += 1
-            else:
+            elif descend(f"{rd}/{d}" if rd else d, only):
                 keep.append(d)
         dirnames[:] = keep
+        if only and not selected(f"{rd}/x" if rd else "x", only):
+            names = []                       # a folder passed through on the way down
         for n in sorted(names):
             if n.startswith("."):
                 rep["hidden"] += 1
@@ -440,8 +525,7 @@ def scan(root, recursive=True, progress=None, cancel=None, workers=8, skip_dirs=
                 rep["other_type"] += 1
             else:
                 full = os.path.join(dirpath, n)
-                floor = (photo_min_size if photo_min_size is not None
-                         and n.lower().endswith(IMAGE_EXTS) else min_size)
+                floor = size_floor(n, min_size, photo_min_size)
                 try:
                     small = os.path.getsize(full) < floor
                 except OSError:
@@ -462,7 +546,7 @@ def scan(root, recursive=True, progress=None, cancel=None, workers=8, skip_dirs=
         else:
             failed.append((path, why))
 
-    def probe_any(path, root, timeout=120):
+    def probe_any(path, root, timeout=PROBE_TIMEOUT):
         if path.lower().endswith(IMAGE_EXTS):
             return probe_image(path, root)
         return probe_ex(path, root, timeout=timeout)
@@ -485,7 +569,7 @@ def scan(root, recursive=True, progress=None, cancel=None, workers=8, skip_dirs=
                 rep["cancelled"] = True
                 break
             rep["retried"] += 1
-            res = probe_any(path, root, timeout=300)
+            res = probe_any(path, root, timeout=PROBE_RETRY_TIMEOUT)
             failed.remove((path, why))
             take(path, res)
     rep["rejected"] = sorted(([os.path.relpath(p, root), r, d] for p, (r, d) in failed),
@@ -528,22 +612,27 @@ def describe_exts(exts):
 
 def scan_summary(rep, n_found, infos=None):
     """Plain-language account of a scan: the criteria, and where every file went."""
-    where = "including subfolders" if rep.get("recursive", True) else "this folder only"
+    where = ("chosen subfolders: " + only_text(rep["only"]) if rep.get("only")
+             else "including subfolders" if rep.get("recursive", True) else "this folder only")
     floors = []
-    if rep.get("min_size"):
-        floors.append(f"at least {human(rep['min_size'])}")
-    if rep.get("photo_min_size") is not None and set(rep.get("exts") or ()) & set(IMAGE_EXTS):
-        floors.append(f"photos at least {human(rep['photo_min_size'])}"
-                      if rep["photo_min_size"] else "photos of any size")
+    exts = set(rep.get("exts") or ())
+    videos, photos = bool(exts & set(VIDEO_EXTS)), bool(exts & set(IMAGE_EXTS))
+    if videos and rep.get("min_size"):
+        floors.append(f"videos at least {human(rep['min_size'])}" if photos
+                      else f"at least {human(rep['min_size'])}")
+    if photos:
+        pf = rep.get("min_size") if rep.get("photo_min_size") is None else rep["photo_min_size"]
+        floors.append(f"photos at least {human(pf)}" if pf else "photos of any size")
     lines = [f"Folder: {rep['root']} ({where})",
              f"Examined {rep['examined']} file(s): type {describe_exts(rep['exts'])}"
              + (", " + ", ".join(floors) if floors else "")]
     by = {}
     for _, reason, _ in rep.get("rejected", []):
         by[reason] = by.get(reason, 0) + 1
-    n_photos = sum(1 for i in infos or () if is_photo(i))
-    found = (f"{n_found - n_photos} video(s) and {n_photos} photo(s) found" if n_photos
-             else f"{n_found} video(s) found")
+    if infos is not None:
+        found = count_text(contents(infos)) + " found"
+    else:
+        found = f"{n_found} file(s) found"
     lines.append(f"  {found}"
                  + (f", {rep['handled']} of them already handled by vidshrink (hidden in "
                     "Select unless you show them)" if rep.get("handled") else ""))
@@ -603,13 +692,44 @@ PHOTO_CHOICE_LABELS = {
     ("png", "heic"): "HEIC, lossy (transparency filled with white)",
     ("png", "keep"): "Leave PNGs as they are",
 }
-# The user's choice (2026-12-15): a phone batch goes to what its Gallery shows,
-# a PC batch to the most compact exact form.
-PHOTO_DEFAULTS = {"phone": {"photo_jpeg": "heic", "photo_png": "webp-lossless"},
-                  "pc": {"photo_jpeg": "jxl-lossless", "photo_png": "jxl-lossless"}}
-PHOTO_QUALITIES = ("small", "balanced", "high", "custom")
-PHOTO_KEYS = ("photo_jpeg", "photo_png", "photo_quality", "photo_q", "photo_min_saving",
-              "photo_check")
+# What JPEGs and PNGs become in a new batch. The user's choice (2026-12-15): a
+# phone batch goes to what its Gallery shows, a PC batch to the most compact
+# exact form.
+PHOTO_FORMAT_DEFAULTS = {"phone": {"photo_jpeg": "heic", "photo_png": "webp-lossless"},
+                         "pc": {"photo_jpeg": "jxl-lossless", "photo_png": "jxl-lossless"}}
+
+
+# ---- size floors: separate for videos and photos, always. Examine: below it a
+# file is not analysed, nor copied from a phone. Select: the Select page's (and
+# `new --min-size`'s) default listing floor. Photos are small next to videos
+# (web downloads 100-500 KB, measured), so theirs are 0: a video floor applied
+# to photos once left all 8,718 photos of a phone folder behind.
+VIDEO_EXAMINE_MIN = 1 << 20
+VIDEO_SELECT_MIN = 20 << 20
+PHOTO_EXAMINE_MIN = 0
+PHOTO_SELECT_MIN = 0
+
+
+def size_floor(x, video_min, photo_min=None):
+    """The size floor for x (a file name, an info dict or a batch item): photo_min
+    for a photo (None: video_min, the rule before photos had their own),
+    video_min for anything else."""
+    photo = (x.lower().endswith(IMAGE_EXTS) if isinstance(x, str) else is_photo(x))
+    return (video_min if photo_min is None else photo_min) if photo else video_min
+
+
+def downscale_lines(rows, limit=12):
+    """'rel: 1920×1080 → 1280×720' for the files a downscale would shrink, at most
+    limit of them and a count of the rest: the GUI dialog and the CLI list alike."""
+    out = [f"{rel}: {wh(a)} → {wh(b)}" for rel, a, b in rows[:limit]]
+    if len(rows) > limit:
+        out.append(f"… and {len(rows) - limit} more")
+    return out
+
+
+def saved_pct(size, out_size):
+    """How much smaller out_size is than size, in % (negative: bigger)."""
+    return (1 - out_size / size) * 100 if size else 0.0
 
 
 def target_info(key):
@@ -618,8 +738,66 @@ def target_info(key):
         {"label": "unchanged", "codec": "", "ext": "", "kind": "image"}
 
 
+def photo_source(info):
+    """'png' or 'jpeg': which of the batch's two photo settings a photo follows."""
+    return "png" if info.get("vcodec") == "png" else "jpeg"
+
+
 def photo_choice(settings, info):
-    return settings.get("photo_png" if info.get("vcodec") == "png" else "photo_jpeg") or "keep"
+    return settings.get("photo_" + photo_source(info)) or "keep"
+
+
+def is_lossy(choice):
+    return choice not in ("keep",) and not choice.endswith("-lossless")
+
+
+# ---- what a set of files holds, and saying only what applies to it. A photos-only
+# batch must not talk about H.265, VMAF or "0:00 of video"; a batch with no PNG
+# must not talk about what PNGs become.
+
+def contents(items):
+    """{'videos', 'photos', 'jpeg', 'png', 'bytes', 'seconds'} for infos or batch
+    items (None: unknown, treated as holding everything)."""
+    c = {"videos": 0, "photos": 0, "jpeg": 0, "png": 0, "bytes": 0, "seconds": 0.0}
+    for x in items:
+        info = x.get("info", x)
+        c["bytes"] += x.get("size") or info.get("size") or 0
+        if is_photo(info):
+            c["photos"] += 1
+            c[photo_source(info)] += 1
+        else:
+            c["videos"] += 1
+            c["seconds"] += info.get("duration") or 0
+    return c
+
+
+def count_text(c):
+    """'3 video(s) and 6 photo(s)', '6 photo(s)', '3 video(s)' or 'no files'."""
+    parts = [f"{c[k]:,} {k[:-1]}(s)" for k in ("videos", "photos") if c[k]]
+    return " and ".join(parts) or "no files"
+
+
+def contents_text(items):
+    """'6 photo(s) · 6.2 MB', with ' · 0:12 of video' only when videos are in it."""
+    c = contents(items)
+    return (f"{count_text(c)} · {human(c['bytes'])}"
+            + (f" · {hms(c['seconds'])} of video" if c["videos"] else ""))
+
+
+def photo_settings_text(s, c=None):
+    """'photos: JPEG → HEIC (quality balanced, checks: brightness + texture)', naming
+    only the photo types in c (None: both); "" without photos."""
+    if c is not None and not c["photos"]:
+        return ""
+    kinds = [k for k in ("jpeg", "png") if c is None or c[k]]
+    conv = ", ".join(f"{k.upper()} → "
+                     + PHOTO_CHOICE_LABELS[(k, s.get('photo_' + k, 'keep'))].split(":")[0]
+                     for k in kinds)
+    out = "photos: " + conv
+    if any(is_lossy(s.get("photo_" + k, "keep")) for k in kinds):
+        out += (f" (quality {s.get('photo_quality', 'balanced')}, checks: "
+                f"{checks_label(s).lower()})")
+    return out
 
 
 def photo_plan(settings, info):
@@ -634,14 +812,15 @@ def photo_plan(settings, info):
     opts = {"target": fmt,
             "mode": "lossless" if lossless else "custom" if quality == "custom" else "tier",
             "tier": quality if quality in imgshrink.TIERS else "balanced",
-            "q": int(settings.get("photo_q") or 80),
+            "q": int(settings.get("photo_q") or imgshrink.DEFAULT_Q),
             "min_saving": float(settings.get("photo_min_saving", imgshrink.MIN_SAVING)),
             # A batch from before the checks were selectable was judged on luma only.
-            "check": imgshrink.checks_text(settings.get("photo_check") or "luma")}
+            "check": imgshrink.checks_text(settings.get("photo_check") or imgshrink.LEGACY_CHECKS)}
     return f"photo-{fmt}", opts
 
 
-def photo_parallel_for(settings, threads, megapixels=12.0, targets=None):
+def photo_parallel_for(settings, threads, megapixels=imgshrink.TYPICAL_MEGAPIXELS,
+                       targets=None):
     """Photos processed at once: the setting, or Automatic (one per CPU thread of
     the budget, as few as the free memory allows for the heaviest of the
     formats `targets` the batch writes; see PHOTO_NOTES.md)."""
@@ -662,7 +841,8 @@ def quality_text(it, full=False):
             parts.append(f"texture {sc['texture']:.0%}" + (
                 f" (worst areas {sc['texture_low']:.0%})" if full else ""))
         if sc.get("de99") is not None:
-            parts.append(f"ΔE {sc['de99']:.1f}" + (" (worst 1%)" if full else ""))
+            parts.append(f"ΔE {sc['de99']:.1f}"
+                         + (f" (worst {100 - imgshrink.DE_PERCENTILE}%)" if full else ""))
         if sc.get("s2") is not None:
             parts.append(f"ssimulacra2 {sc['s2']:.1f}" if full else f"s2 {sc['s2']:.0f}")
         return " · ".join(parts)
@@ -674,7 +854,7 @@ def quality_text(it, full=False):
 def checks_label(settings):
     """'Brightness + Texture (fine detail)': the photo checks a batch uses."""
     return " + ".join(imgshrink.CHECK_LABELS[c] for c in
-                      imgshrink.parse_checks(settings.get("photo_check") or "luma"))
+                      imgshrink.parse_checks(settings.get("photo_check") or imgshrink.LEGACY_CHECKS))
 
 
 def probe_image(path, root=None, timeout=None):
@@ -821,11 +1001,14 @@ def _smoke(codec, backend):
     return r.returncode == 0
 
 
+BACKENDS = ("cpu", "qsv", "nvenc", "vaapi")    # software first: smallest files
+
+
 def available_backends(codec):
     """Usable backends for a codec, software first (smallest files)."""
     key = ("backends", codec)
     if key not in _probe_cache:
-        _probe_cache[key] = [b for b in ("cpu", "qsv", "nvenc", "vaapi")
+        _probe_cache[key] = [b for b in BACKENDS
                              if (codec, b) in ENCODERS and _smoke(codec, b)]
     return _probe_cache[key]
 
@@ -1070,7 +1253,7 @@ def audio_args(info, settings, target):
     """Per-stream audio plan. Uncompressed PCM (Canon: 1.5 Mbps) is the big win;
     already-small lossy tracks (AMR at 12 kbps) must not be inflated."""
     args, notes, idx = [], [], 0
-    cap = int(settings.get("audio_kbps") or 160)
+    cap = int(settings.get("audio_kbps") or DEFAULT_SETTINGS["audio_kbps"])
     kind = target["audio"]
     for a in info.get("audio") or []:
         if a["codec"] in ("unknown", "none"):
@@ -1206,7 +1389,7 @@ def data_packets(path):
     try:
         r = run([tool("ffprobe"), "-v", "error", "-select_streams", "d", "-count_packets",
                  "-show_entries", "stream=codec_tag_string,nb_read_packets", "-of", "json",
-                 path], timeout=600)
+                 path], timeout=TOOL_CHECK_TIMEOUT)
         streams = json.loads(r.stdout or "{}").get("streams") or []
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return []
@@ -1355,7 +1538,9 @@ def _pid_alive(pid):
     return True
 
 
-DEFAULT_SETTINGS = {
+# ---- settings, kept apart by kind: what only videos use, what only photos use
+# (all "photo_" keys), and the CPU budget both share. A batch stores them all.
+VIDEO_SETTING_DEFAULTS = {
     "target": "hevc", "backend": "cpu", "quality": "balanced", "quality_value": None,
     "speed": "balanced", "max_height": 0, "deinterlace": True, "audio_kbps": 160,
     # Quality check on videos: "every" file, only to judge stronger re-encodes
@@ -1369,24 +1554,39 @@ DEFAULT_SETTINGS = {
     # sharper one stays. With VMAF off nothing could check, so no retry at all.
     "retries": 2,
     "retry_vmaf_floor": 90,
-    # Files encoded at once; 0 = automatic (parallel_for).
+    # Videos encoded at once; 0 = automatic (parallel_for).
     "parallel": 0,
-    # Logical CPUs every encode, decode and VMAF may use, shared by the files
-    # encoded at once; 0 = all but two, so the desktop keeps a free core.
-    "cpu_threads": 0,
     # Warn about results above what the phone's decoders declare (playback.py):
     # 2400x1080 AV1 plays in Google Photos but is a black screen in Samsung Gallery.
     "check_playback": True,
-    # Photos (imgshrink.py): what JPEGs and PNGs become (PHOTO_CHOICES; a new
-    # batch takes PHOTO_DEFAULTS["phone"] or ["pc"]), the quality tier of the
-    # lossy ones (SSIM targets, or "custom" with photo_q), the saving a lossy
-    # result must reach, and photos at once (0 = automatic). photo_check: how
-    # a lossy photo is judged, imgshrink.CHECKS joined by "+".
-    "photo_jpeg": "jxl-lossless", "photo_png": "jxl-lossless",
-    "photo_quality": "balanced", "photo_q": 80,
+}
+# Photos (imgshrink.py): what JPEGs and PNGs become (PHOTO_CHOICES; a new batch
+# takes PHOTO_FORMAT_DEFAULTS["phone"] or ["pc"]), the quality tier of the lossy
+# ones (imgshrink.TIERS, or "custom" with photo_q), how a lossy photo is judged
+# (imgshrink.CHECKS joined by "+"), the saving a lossy result must reach, and
+# photos at once (0 = automatic, photo_parallel_for).
+PHOTO_SETTING_DEFAULTS = {
+    **PHOTO_FORMAT_DEFAULTS["pc"],
+    "photo_quality": "balanced", "photo_q": imgshrink.DEFAULT_Q,
     "photo_check": imgshrink.checks_text(imgshrink.DEFAULT_CHECKS),
     "photo_min_saving": imgshrink.MIN_SAVING, "photo_parallel": 0,
 }
+SHARED_SETTING_DEFAULTS = {
+    # Logical CPUs every encode, decode, VMAF and photo may use, shared by the
+    # files processed at once; 0 = all but cpulimit.SPARE, so the desktop keeps
+    # free cores.
+    "cpu_threads": 0,
+}
+DEFAULT_SETTINGS = {**VIDEO_SETTING_DEFAULTS, **PHOTO_SETTING_DEFAULTS, **SHARED_SETTING_DEFAULTS}
+# What the numeric settings may be: the wizard's boxes and the command line check
+# against the same bounds.
+SETTING_RANGES = {"audio_kbps": (32, 512), "min_saving": (0, 90), "retry_vmaf_floor": (50, 100),
+                  "photo_q": (1, 100), "photo_min_saving": (0, 90), "photo_parallel": (0, 64)}
+# The photo settings that decide a photo's output (a change re-queues photos).
+PHOTO_KEYS = tuple(k for k in PHOTO_SETTING_DEFAULTS if k != "photo_parallel")
+# The choices, from the tables that define them (QUALITY, SPEED).
+VIDEO_QUALITIES = tuple(QUALITY[("hevc", "cpu")])           # high, balanced, small
+SPEEDS = tuple(SPEED[("hevc", "cpu")])                       # fast, balanced, thorough
 
 MAX_PARALLEL = 2
 # Measured 1 vs 2 files at once (i7-11850H, turbo on; VIDSHRINK_NOTES.md). One
@@ -1429,17 +1629,16 @@ def auto_name(source_root, settings, infos=None):
 
 
 def describe_settings(s, job=None):
-    """One line: the video format and, if the batch has photos, what they become."""
-    out = TARGETS[s["target"]]["label"]
-    if job is None or any(is_photo(it) for it in job.items):
-        out += ("; photos: JPEG → " + PHOTO_CHOICE_LABELS[("jpeg", s.get("photo_jpeg", "keep"))]
-                .split(":")[0] + ", PNG → "
-                + PHOTO_CHOICE_LABELS[("png", s.get("photo_png", "keep"))].split(":")[0])
-        if any(not s.get(k, "keep").endswith(("-lossless", "keep"))
-               for k in ("photo_jpeg", "photo_png")):
-            out += (f" (quality {s.get('photo_quality', 'balanced')}, checks: "
-                    f"{checks_label(s).lower()})")
-    return out
+    """One line: the video format if the batch has videos, what its photos
+    become if it has photos (only the photo types it holds)."""
+    c = contents(job.items) if job is not None else None
+    parts = []
+    if c is None or c["videos"]:
+        parts.append(TARGETS[s["target"]]["label"])
+    photo = photo_settings_text(s, c)
+    if photo:
+        parts.append(photo if parts else photo[0].upper() + photo[1:])
+    return "; ".join(parts)
 
 
 class Job:
@@ -1636,8 +1835,11 @@ class Job:
     def item_target(self, it):
         """The output format of this item: the one it was encoded with, if it was.
         A photo's comes from the batch's photo choices (None: left as it is)."""
-        if it.get("target"):
-            return it["target"]
+        return it.get("target") or self.planned_target(it)
+
+    def planned_target(self, it):
+        """The format the batch's settings give this item now (a photo's from the
+        photo choices, None when left as it is; a video's from the video target)."""
         if is_photo(it):
             return photo_plan(self.item_settings(it), it["info"])[0]
         return self.item_settings(it)["target"]
@@ -1691,7 +1893,12 @@ class Job:
                 for k in ("choice", "override", "flag", "keep"):
                     it.pop(k, None)
             if it["status"] == "done" and not redo_done:
-                it.setdefault("target", old["target"])
+                # Remember the format it was made in (a photo's from the old photo
+                # choices, a video's from the old video target).
+                if not it.get("target"):
+                    it["target"] = (photo_plan(dict(old, **(it.get("override") or {})),
+                                               it["info"])[0]
+                                    if is_photo(it) else old["target"])
                 continue
             if it["status"] == "done":
                 try:
@@ -1708,7 +1915,9 @@ class Job:
         self.data.pop("downscale_ok", None)     # agreed for the old settings, not these
         self.data.setdefault("history", []).append(
             {"until": time.strftime("%Y-%m-%d %H:%M"), "settings": old})
-        self.data["settings"] = dict(DEFAULT_SETTINGS, **settings)
+        # On top of the old settings, not the defaults: what the caller did not
+        # set (a CLI --retries 4 the GUI has no box for) stays as it was.
+        self.data["settings"] = {**DEFAULT_SETTINGS, **old, **settings}
         infos = [it["info"] for it in self.items]
         if self.data["name"] in (auto_name(self.data["source_root"], old),
                                  auto_name(self.data["source_root"], old, infos)):
@@ -1910,7 +2119,8 @@ class Runner:
         todo = [it for it in job.items if it["status"] == "pending" and not it["applied"]]
         photos = [it for it in todo if is_photo(it)]
         videos = [it for it in todo if not is_photo(it)]
-        mp = max((it["info"].get("megapixels") or 12.0 for it in photos), default=12.0)
+        mp = max((it["info"].get("megapixels") or imgshrink.TYPICAL_MEGAPIXELS for it in photos),
+                 default=imgshrink.TYPICAL_MEGAPIXELS)
         fmts = {o["target"] for it in photos
                 if (o := photo_plan(job.item_settings(it), it["info"])[1])}
         p_workers = max(1, min(self.photo_workers
@@ -2021,7 +2231,7 @@ class Runner:
         if not os.path.exists(src):
             return self._fail(it, "source file is gone", slot)
         st = os.stat(src)
-        if st.st_size != it["size"] or abs(st.st_mtime - it["mtime"]) > 2:
+        if st.st_size != it["size"] or abs(st.st_mtime - it["mtime"]) > MTIME_SLACK:
             fresh = probe(src, job.data["source_root"])     # changed since analysis
             if not fresh:
                 return self._fail(it, "source no longer has a readable video stream", slot)
@@ -2046,7 +2256,7 @@ class Runner:
         floor = 1 - min_saving / 100
         retries = int(s.get("retries") or 0)
         checked = vmaf_mode(s) != "off" and vmaf_available()
-        vfloor = float(s.get("retry_vmaf_floor", 90) or 0)
+        vfloor = float(s.get("retry_vmaf_floor", DEFAULT_SETTINGS["retry_vmaf_floor"]) or 0)
         keep = f"{stem}.part.keep{ext}"       # ".part." too: recover() clears it after a crash
         self._set(it, status="running", error=None, notes=[], attempts=[])
         dur = info.get("duration") or 0
@@ -2129,7 +2339,7 @@ class Runner:
                 os.replace(keep, part)
                 q, notes, vmaf = before
                 got = "its VMAF could not be measured" if v is None else f"VMAF {v:g}"
-                extra.append(f"q{next_q} would have saved {(1 - size_now / it['size']) * 100:.0f}% "
+                extra.append(f"q{next_q} would have saved {saved_pct(it['size'], size_now):.0f}% "
                              f"but {got}, under {vfloor:g}: kept the sharper q{q}")
                 self.on_event({"type": "retry_rejected", "slot": slot, "rel": it["rel"],
                                "q": q, "next_q": next_q, "vmaf": v, "floor": vfloor})
@@ -2250,7 +2460,7 @@ class Runner:
         if not os.path.exists(src):
             return self._fail(it, "source file is gone", slot)
         st = os.stat(src)
-        if st.st_size != it["size"] or abs(st.st_mtime - it["mtime"]) > 2:
+        if st.st_size != it["size"] or abs(st.st_mtime - it["mtime"]) > MTIME_SLACK:
             fresh, why = probe_image(src, job.data["source_root"])   # changed since analysis
             if not fresh:
                 return self._fail(it, "source is no longer a readable photo", slot)
@@ -2294,9 +2504,7 @@ class Runner:
                  "plan": res.get("plan"), "trials": res.get("trials") or [],
                  "scores": res.get("scores"), "checks": res.get("checks"),
                  "flags": res.get("flags") or [], "secs": secs}
-        notes = list(res.get("notes") or [])
-        if "flattened" in facts["flags"]:
-            notes.append("transparency filled with white (HEIC has no alpha here)")
+        notes = list(res.get("notes") or [])   # imgshrink already notes a flattened alpha
         if res["status"] == "done":
             os.replace(part, final)
             out_info = {"kind": "image", "vcodec": imgshrink.FORMATS[opts["target"]]["label"],

@@ -43,7 +43,7 @@ def select(infos, min_size, codecs, include_efficient, include_handled=False,
     and a photo that must stay as it is (motion photo...) is left out."""
     out = []
     for i in infos:
-        if i["size"] < (photo_min_size if core.is_photo(i) else min_size):
+        if i["size"] < core.size_floor(i, min_size, photo_min_size):
             continue
         if core.is_photo(i) and i.get("keep_reason"):
             continue
@@ -60,12 +60,45 @@ def select(infos, min_size, codecs, include_efficient, include_handled=False,
 TYPES = {"all": core.MEDIA_EXTS, "videos": core.VIDEO_EXTS, "photos": core.IMAGE_EXTS}
 
 
-def do_scan(root, recursive=True, verbose=False, types="all", photo_min_size=None):
+def check_only(root, only):
+    """--only folders, relative to root; each must exist."""
+    for d in only or ():
+        if not os.path.isdir(os.path.join(root, d)):
+            raise SystemExit(f"--only {d}: no such folder in {root}")
+    return only or None
+
+
+def ranged(key, kind=float):
+    """An argparse type: a number within core.SETTING_RANGES[key], the bounds the
+    wizard's boxes have."""
+    lo, hi = core.SETTING_RANGES[key]
+
+    def parse(text):
+        v = kind(text)
+        if not lo <= v <= hi:
+            raise argparse.ArgumentTypeError(f"{text}: must be from {lo} to {hi}")
+        return v
+    parse.__name__ = key.replace("_", " ")
+    return parse
+
+
+def slot_name(k):
+    """A, B, ... for the files encoded side by side."""
+    return chr(ord("A") + k)
+
+
+def do_scan(root, recursive=True, verbose=False, types="all", photo_min_size=None, only=None):
+    """Analyse root as the wizard's Analyse step does: videos under
+    core.VIDEO_EXAMINE_MIN are not opened, photos have their own floor."""
     def prog(done, total, rel):
         print(f"\r  analysing {done}/{total} ", end="", flush=True)
+    if only and not recursive:
+        raise SystemExit("--only picks subfolders: it cannot go with --no-recursive")
     rep = {}
     infos = core.scan(root, recursive=recursive, progress=prog, report=rep, exts=TYPES[types],
-                      photo_min_size=photo_min_size)
+                      min_size=core.VIDEO_EXAMINE_MIN,
+                      photo_min_size=core.PHOTO_EXAMINE_MIN if photo_min_size is None
+                      else photo_min_size, only=check_only(root, only))
     print("\r" + " " * 40 + "\r", end="")
     for line in core.scan_summary(rep, len(infos), infos):
         print(line)
@@ -93,11 +126,8 @@ def print_table(infos):
 
 def cmd_scan(a):
     need_ffmpeg()
-    infos = do_scan(a.dir, not a.no_recursive, verbose=a.list, types=a.types)
-    n_ph = sum(1 for i in infos if core.is_photo(i))
-    print((f"{len(infos) - n_ph} video file(s) and {n_ph} photo(s)" if n_ph
-           else f"{len(infos)} video file(s)")
-          + f", {core.human(sum(i['size'] for i in infos))}\n")
+    infos = do_scan(a.dir, not a.no_recursive, verbose=a.list, types=a.types, only=a.only)
+    print(core.contents_text(infos) + "\n")
     for codec, (n, b) in core.summarize(infos).items():
         mark = "  (already efficient)" if codec in core.EFFICIENT_CODECS else ""
         print(f"  {codec:<12} {n:5} files  {core.human(b):>10}  "
@@ -131,7 +161,7 @@ def photo_settings(a):
     computer cannot write stops here, with what to install."""
     s = {"photo_jpeg": a.photo_jpeg, "photo_png": a.photo_png,
          "photo_quality": "custom" if a.photo_q else a.photo_quality,
-         "photo_q": a.photo_q or 80, "photo_min_saving": a.photo_min_saving,
+         "photo_q": a.photo_q or core.DEFAULT_SETTINGS["photo_q"], "photo_min_saving": a.photo_min_saving,
          "photo_parallel": a.photo_parallel,
          "photo_check": core.imgshrink.checks_text(a.photo_check)}
     if "ssimulacra2" in s["photo_check"] and not core.imgshrink.ssimulacra2_available():
@@ -157,7 +187,7 @@ def cmd_new(a):
         raise SystemExit(f"encoder {backend!r} is not usable for {a.target} here "
                          f"(available: {', '.join(backends) or 'none'})")
     infos = select(do_scan(a.dir, not a.no_recursive, types=a.types,
-                           photo_min_size=core.parse_size(a.photo_min_size)),
+                           photo_min_size=core.parse_size(a.photo_min_size), only=a.only),
                    core.parse_size(a.min_size),
                    set(a.codecs.split(",")) if a.codecs else None, a.include_efficient,
                    a.include_handled, core.parse_size(a.photo_min_size))
@@ -186,13 +216,14 @@ def cmd_new(a):
     if down:
         job.data["downscale_ok"] = True
         job.save()
-    n_ph = sum(1 for i in infos if core.is_photo(i))
-    print(f"batch {job.id}: {len(infos)} file(s), {core.human(sum(i['size'] for i in infos))}"
-          + (f" -> {target['label']} with {core.ENCODERS[(target['codec'], backend)]}"
-             f" at {core.quality_value(settings)}" if n_ph < len(infos) else ""))
-    if n_ph:
-        s_full = dict(core.DEFAULT_SETTINGS, **settings)
-        print(f"  {n_ph} photo(s): " + core.describe_settings(s_full).split("; photos: ")[1])
+    c = core.contents(infos)
+    print(f"batch {job.id}: {core.contents_text(infos)}")
+    if c["videos"]:
+        print(f"  {c['videos']} video(s) -> {target['label']} with "
+              f"{core.ENCODERS[(target['codec'], backend)]} at {core.quality_value(settings)}")
+    if c["photos"]:
+        print(f"  {c['photos']} photo(s): "
+              + core.photo_settings_text(job.settings, c)[len("photos: "):])
     print(f"staged outputs: {job.data['staging_root']}")
     if a.run:
         run_job(job, a.parallel or None)
@@ -218,7 +249,7 @@ def run_job(job, workers=None, threads=None):
         if batch["workers"] == 1:
             st = next(iter(flight.values()), ["", ""])[1]
             return f"   {st}   batch {batch['overall'] * 100:4.1f}%{eta}"
-        parts = [f"{'AB'[k]}: {flight[k][1]}" for k in sorted(flight)]
+        parts = [f"{slot_name(k)}: {flight[k][1]}" for k in sorted(flight)]
         return "   " + " | ".join(parts) + f" | batch {batch['overall'] * 100:4.1f}%{eta}"
 
     def name(e):
@@ -262,7 +293,7 @@ def run_job(job, workers=None, threads=None):
                 + ("; Ctrl-Z pauses." if os.name != "nt" else "."), True)
         elif t == "item_start":
             flight[slot] = [e["rel"], "starting"]
-            tag = f" ({'AB'[slot]})" if batch["workers"] > 1 else ""
+            tag = f" ({slot_name(slot)})" if batch["workers"] > 1 else ""
             say(f"[{e['n']}/{e['of']}]{tag} {e['rel']}", True)
             say(status_line())
         elif t == "progress":
@@ -287,7 +318,7 @@ def run_job(job, workers=None, threads=None):
                 f"keeping the sharper q{e['q']}", True)
         elif t == "item_done":
             flight.pop(slot, None)
-            pct = (1 - e["out_size"] / e["size"]) * 100
+            pct = core.saved_pct(e["size"], e["out_size"])
             q = (", identical pixels" if e.get("exact") else
                  ", " + core.quality_text(e) if e.get("ssim") is not None else
                  f", VMAF {e['vmaf']}" if e.get("vmaf") is not None else "")
@@ -352,10 +383,8 @@ def confirm_downscale(rows, yes):
     if not rows:
         return True
     print(f"{len(rows)} video(s) will be DOWNSCALED to a lower resolution:")
-    for rel, b, c in rows[:20]:
-        print(f"  {rel}: {core.wh(b)} -> {core.wh(c)}")
-    if len(rows) > 20:
-        print(f"  ... and {len(rows) - 20} more")
+    for line in core.downscale_lines(rows):
+        print("  " + line)
     if yes:
         return True
     if not sys.stdin.isatty():
@@ -396,12 +425,14 @@ def cmd_status(a):
     print(f"{j.data['name']}  ({j.id}, {j.state()}"
           + (f", encoding now in process {running}" if running else "") + ")")
     print(f"  source : {j.data['source_root']}")
-    print(f"  target : {core.TARGETS[s['target']]['label']} via "
-          f"{core.ENCODERS[(core.TARGETS[s['target']]['codec'], s['backend'])]}"
-          f" q{core.quality_value(s)} ({s['quality']}), speed {s['speed']},"
-          f" {core.parallel_for(s)} file(s) at once")
-    if any(core.is_photo(it) for it in j.items):
-        print("  photos : " + core.describe_settings(s, j).split("; photos: ")[1])
+    cj = core.contents(j.items)
+    if cj["videos"]:
+        print(f"  videos : {core.TARGETS[s['target']]['label']} via "
+              f"{core.ENCODERS[(core.TARGETS[s['target']]['codec'], s['backend'])]}"
+              f" q{core.quality_value(s)} ({s['quality']}), speed {s['speed']},"
+              f" {core.parallel_for(s)} file(s) at once")
+    if cj["photos"]:
+        print("  photos : " + core.photo_settings_text(s, cj)[len("photos: "):])
     left = sum(1 for it in j.items if it["status"] == "skipped" and it.get("keep")
                and not it["applied"])
     print(f"  files  : {c['total']} total, {c['done']} encoded, {c['pending']} pending, "
@@ -410,7 +441,7 @@ def cmd_status(a):
           + (f", {c['skipped'] - left} kept as original" if c["skipped"] - left else "")
           + (f", {left} photo(s) left as they are" if left else ""))
     if src:
-        print(f"  so far : {core.human(src)} -> {core.human(out)} ({(1 - out / src) * 100:.0f}% smaller)")
+        print(f"  so far : {core.human(src)} -> {core.human(out)} ({core.saved_pct(src, out):.0f}% smaller)")
     for it in j.items:
         if it["status"] == "failed":
             print(f"  failed : {it['rel']}: {it['error']}")
@@ -434,7 +465,7 @@ def cmd_status(a):
 
 def describe(it):
     i, o = it["info"], it.get("out_info") or {}
-    pct = (1 - it["out_size"] / it["size"]) * 100
+    pct = core.saved_pct(it["size"], it["out_size"])
     q = "" if core.quality_text(it) == "–" else "  " + (
         "identical pixels" if it.get("exact") else
         core.quality_text(it, full=True) if it.get("ssim") is not None else
@@ -605,95 +636,116 @@ def main():
                    help="videos, photos (JPEG, PNG) or both (default)")
     s.add_argument("--list", action="store_true", help="also list every file")
     s.add_argument("--no-recursive", action="store_true")
+    s.add_argument("--only", action="append", metavar="SUB",
+                   help="only this subfolder of DIR and everything in it (repeatable: "
+                        "--only DCIM/Camera --only Pictures)")
     s.set_defaults(fn=cmd_scan)
 
     s = sub.add_parser("encoders", help="show usable encoders")
     s.set_defaults(fn=cmd_encoders)
 
     s = sub.add_parser("new", help="create a batch from a folder")
+    D, im = core.DEFAULT_SETTINGS, core.imgshrink
     s.add_argument("dir")
+    # ---- which files (both kinds)
     s.add_argument("--types", choices=list(TYPES), default="all",
                    help="videos, photos (JPEG, PNG) or both (default)")
-    s.add_argument("--min-size", default="20M", help="only videos at least this big (20M, 500K, 1G)")
-    s.add_argument("--photo-min-size", default="0",
-                   help="only photos at least this big (default: every size)")
-    pc = core.PHOTO_DEFAULTS["pc"]
-    s.add_argument("--photo-jpeg", choices=core.PHOTO_CHOICES["jpeg"], default=pc["photo_jpeg"],
-                   help="what JPEG photos become (default: %(default)s, the byte-exact JPEG XL "
-                        "repack; a phone's Gallery cannot show .jxl: use heic or webp for "
-                        "photos going back to a phone)")
-    s.add_argument("--photo-png", choices=core.PHOTO_CHOICES["png"], default=pc["photo_png"],
-                   help="what PNG images become (default: %(default)s)")
-    s.add_argument("--photo-quality", choices=list(core.imgshrink.TIERS), default="balanced",
-                   help="lossy photo formats: compress as far as the photo still passes "
-                        "the checks (--photo-check) at this tier's floors; brightness SSIM "
-                        + ", ".join(f"{k} {v}" for k, v in core.imgshrink.TIERS.items())
-                        + " (with texture ticked, one tier lower: " + ", ".join(
-                            f"{k} {v}" for k, v in core.imgshrink.LUMA_UNDER_TEXTURE.items())
-                        + "); texture kept " + ", ".join(
-                            f"{k} {v['texture']:.0%}%" for k, v in core.imgshrink.FLOORS.items()))
-    s.add_argument("--photo-check", default=core.DEFAULT_SETTINGS["photo_check"],
-                   metavar="CHECKS",
-                   help="how lossy photos are judged: any of "
-                        + ", ".join(core.imgshrink.CHECKS) + " joined by + (a photo must "
-                        "pass all; default %(default)s). " + "; ".join(
-                            f"{k}: {v}" for k, v in core.imgshrink.CHECK_HELP.items())
-                        .replace("%", "%%"))         # argparse formats help with %
-    s.add_argument("--photo-q", type=int, metavar="Q",
-                   help="lossy photo formats: this encoder quality (1-100) for every photo, "
-                        "no search")
-    s.add_argument("--photo-min-saving", type=float, default=core.imgshrink.MIN_SAVING,
-                   help="a lossy photo result must be at least this %% smaller, or the "
-                        "original stays (default %(default)s)")
-    s.add_argument("--photo-parallel", type=int, default=0, metavar="N",
-                   help="photos processed at once (0 = one per CPU thread allowed, as memory "
-                        "allows)")
-    s.add_argument("--codecs", help="only these source codecs, comma-separated (see `scan`)")
-    s.add_argument("--include-efficient", action="store_true",
-                   help="also take HEVC/AV1/VP9 sources (skipped by default)")
+    s.add_argument("--only", action="append", metavar="SUB",
+                   help="only this subfolder of DIR and everything in it (repeatable: "
+                        "--only DCIM/Camera --only Pictures)")
+    s.add_argument("--no-recursive", action="store_true")
+    s.add_argument("--codecs", help="only these source codecs, comma-separated (see `scan`; "
+                                    "photos are jpeg or png)")
     s.add_argument("--include-handled", action="store_true",
                    help="also take files vidshrink already handled (its results, originals "
                         "kept after review; skipped by default, from the history database)")
-    s.add_argument("--target", choices=list(core.TARGETS), default="hevc")
-    s.add_argument("--encoder", choices=["auto", "cpu", "qsv", "nvenc", "vaapi"], default="auto",
-                   help="auto = software (smallest files); hardware is faster, files larger")
-    s.add_argument("--quality", choices=["high", "balanced", "small"], default="balanced")
-    s.add_argument("--crf", type=int, help="explicit quality number on the encoder's own scale")
-    s.add_argument("--speed", choices=["fast", "balanced", "thorough"], default="balanced")
-    s.add_argument("--max-height", type=int, default=0,
-                   help="downscale video whose SHORT side is above this, e.g. 1080 = 1920x1080 "
-                        "landscape, 1080x1920 portrait (0 = keep); asks to confirm")
-    s.add_argument("--yes", action="store_true", help="confirm the downscale without asking")
-    s.add_argument("--no-deinterlace", action="store_true")
-    s.add_argument("--audio-kbps", type=int, default=160)
-    s.add_argument("--min-saving", type=float, default=20,
-                   help="re-encode with stronger compression when a file shrinks less than "
-                        "this %%; needs VMAF (see --retry-vmaf)")
-    s.add_argument("--retries", type=int, default=2, help="at most this many re-encodes per file")
-    s.add_argument("--retry-vmaf", type=float, default=core.DEFAULT_SETTINGS["retry_vmaf_floor"],
-                   help="a stronger re-encode is kept only at this VMAF or more, else the "
-                        "first, sharper encode stays (default %(default)g)")
-    s.add_argument("--vmaf", choices=core.VMAF_MODES, default="every",
-                   help="quality check: every file; retries = only the stronger re-encodes it "
-                        "must judge (much faster, most files get no score); off = none, and "
-                        "no stronger re-encodes either")
-    s.add_argument("--no-vmaf", action="store_true", help="same as --vmaf off")
-    s.add_argument("--no-playback-check", action="store_true",
-                   help="encode even videos phones declare they cannot decode in this format "
-                        "(2400x1080 AV1: fine in Google Photos, black in Samsung Gallery); "
-                        "by default they are held for `choose`")
     s.add_argument("--name")
     s.add_argument("--staging", help="where encoded files wait for review "
                                      "(default <dir>/.vidshrink/<id>)")
-    s.add_argument("--no-recursive", action="store_true")
     s.add_argument("--run", action="store_true", help="start encoding straight away")
-    s.add_argument("--parallel", type=int, choices=range(0, core.MAX_PARALLEL + 1), default=0,
-                   metavar="N", help="files encoded at once, 1-%d; 0 = automatic "
+    s.add_argument("--threads", type=int, default=D["cpu_threads"], metavar="N",
+                   help="logical CPUs videos and photos may use in total, at low priority; "
+                        "0 = all but %d (%d of %d here)" % (core.cpulimit.SPARE,
+                                                           core.cpulimit.default(),
+                                                           core.cpulimit.total()))
+    # ---- videos only
+    v = s.add_argument_group("videos")
+    v.add_argument("--min-size", default=core.human(core.VIDEO_SELECT_MIN).replace(" ", ""),
+                   help="only videos at least this big (500K, 20M, 1G; default %(default)s). "
+                        "Videos under " + core.human(core.VIDEO_EXAMINE_MIN) + " are not even "
+                        "analysed, as in the wizard")
+    v.add_argument("--include-efficient", action="store_true",
+                   help="also take HEVC/AV1/VP9 sources (skipped by default)")
+    v.add_argument("--target", choices=list(core.TARGETS), default=D["target"])
+    v.add_argument("--encoder", choices=["auto", *core.BACKENDS], default="auto",
+                   help="auto = software (smallest files); hardware is faster, files larger")
+    v.add_argument("--quality", choices=core.VIDEO_QUALITIES, default=D["quality"])
+    v.add_argument("--crf", type=int, help="explicit quality number on the encoder's own scale")
+    v.add_argument("--speed", choices=core.SPEEDS, default=D["speed"])
+    v.add_argument("--max-height", type=int, default=D["max_height"],
+                   help="downscale video whose SHORT side is above this, e.g. 1080 = 1920x1080 "
+                        "landscape, 1080x1920 portrait (0 = keep); asks to confirm")
+    v.add_argument("--yes", action="store_true", help="confirm the downscale without asking")
+    v.add_argument("--no-deinterlace", action="store_true")
+    v.add_argument("--audio-kbps", type=ranged("audio_kbps", int), default=D["audio_kbps"],
+                   help="most audio bitrate per stereo track (default %(default)s)")
+    v.add_argument("--min-saving", type=ranged("min_saving"), default=D["min_saving"],
+                   help="re-encode with stronger compression when a video shrinks less than "
+                        "this %% (default %(default)g); needs VMAF (see --retry-vmaf)")
+    v.add_argument("--retries", type=int, default=D["retries"],
+                   help="at most this many re-encodes per video (default %(default)s)")
+    v.add_argument("--retry-vmaf", type=ranged("retry_vmaf_floor"), default=D["retry_vmaf_floor"],
+                   help="a stronger re-encode is kept only at this VMAF or more, else the "
+                        "first, sharper encode stays (default %(default)g)")
+    v.add_argument("--vmaf", choices=core.VMAF_MODES, default=D["vmaf"],
+                   help="quality check: every file; retries = only the stronger re-encodes it "
+                        "must judge (much faster, most files get no score); off = none, and "
+                        "no stronger re-encodes either")
+    v.add_argument("--no-vmaf", action="store_true", help="same as --vmaf off")
+    v.add_argument("--no-playback-check", action="store_true",
+                   help="encode even videos phones declare they cannot decode in this format "
+                        "(2400x1080 AV1: fine in Google Photos, black in Samsung Gallery); "
+                        "by default they are held for `choose`")
+    v.add_argument("--parallel", type=int, choices=range(0, core.MAX_PARALLEL + 1),
+                   default=D["parallel"],
+                   metavar="N", help="videos encoded at once, 1-%d; 0 = automatic "
                    "(%s)" % (core.MAX_PARALLEL, ", ".join(f"{b} {n}" for b, n in core.AUTO_PARALLEL.items())))
-    s.add_argument("--threads", type=int, default=0, metavar="N",
-                   help="logical CPUs the encoding may use in total, at low priority; "
-                        "0 = all but two (%d of %d here)" % (core.cpulimit.default(),
-                                                             core.cpulimit.total()))
+    # ---- photos only (the command line has no phone: PC defaults)
+    ph = s.add_argument_group("photos")
+    ph.add_argument("--photo-min-size", default=core.human(core.PHOTO_SELECT_MIN).replace(" ", ""),
+                    help="only photos at least this big (default: every size)")
+    pc = core.PHOTO_FORMAT_DEFAULTS["pc"]
+    ph.add_argument("--photo-jpeg", choices=core.PHOTO_CHOICES["jpeg"], default=pc["photo_jpeg"],
+                    help="what JPEG photos become (default: %(default)s, the byte-exact JPEG XL "
+                         "repack; a phone's Gallery cannot show .jxl: use heic or webp for "
+                         "photos going back to a phone)")
+    ph.add_argument("--photo-png", choices=core.PHOTO_CHOICES["png"], default=pc["photo_png"],
+                    help="what PNG images become (default: %(default)s)")
+    ph.add_argument("--photo-quality", choices=list(im.TIERS), default=D["photo_quality"],
+                    help="lossy photo formats: compress as far as the photo still passes "
+                         "the checks (--photo-check) at this tier's floors; brightness SSIM "
+                         + ", ".join(f"{k} {v:.3f}" for k, v in im.TIERS.items())
+                         + " (with texture ticked, one tier lower: " + ", ".join(
+                             f"{k} {v:.3f}" for k, v in im.LUMA_UNDER_TEXTURE.items())
+                         + "); texture kept " + ", ".join(
+                             f"{k} {v['texture']:.0%}%" for k, v in im.FLOORS.items()))
+    ph.add_argument("--photo-check", default=D["photo_check"], metavar="CHECKS",
+                    help="how lossy photos are judged: any of "
+                         + ", ".join(im.CHECKS) + " joined by + (a photo must "
+                         "pass all; default %(default)s). " + "; ".join(
+                             f"{k}: {v}" for k, v in im.CHECK_HELP.items())
+                         .replace("%", "%%"))         # argparse formats help with %
+    ph.add_argument("--photo-q", type=ranged("photo_q", int), metavar="Q",
+                    help="lossy photo formats: this encoder quality (1-100) for every photo, "
+                         "no search")
+    ph.add_argument("--photo-min-saving", type=ranged("photo_min_saving"),
+                    default=D["photo_min_saving"],
+                    help="a lossy photo result must be at least this %% smaller, or the "
+                         "original stays (default %(default)s)")
+    ph.add_argument("--photo-parallel", type=ranged("photo_parallel", int),
+                    default=D["photo_parallel"], metavar="N",
+                    help="photos processed at once (0 = one per CPU thread allowed, as memory "
+                         "allows)")
     s.set_defaults(fn=cmd_new)
 
     for name, fn, hlp in (("run", cmd_run, "encode (resumes where it stopped)"),

@@ -98,8 +98,8 @@ FORMATS = {
 # at q90, 0.996 at q95. SSIM is harsh on smoothed sensor noise, so these read
 # lower than "looks identical" might suggest.
 TIERS = {"small": 0.955, "balanced": 0.970, "high": 0.985}
-TIER_LABELS = {"small": "Small (≈ JPEG q80)", "balanced": "Balanced (≈ JPEG q90)",
-               "high": "High (≈ JPEG q95)"}
+TIER_JPEG_Q = {"small": 80, "balanced": 90, "high": 95}    # the JPEG quality each matches
+TIER_LABELS = {t: f"{t.title()} (≈ JPEG q{q})" for t, q in TIER_JPEG_Q.items()}
 
 # How a lossy result is judged against its original, in the quality search and in
 # the final check. Any combination can be ticked; a result must pass all of them.
@@ -123,6 +123,8 @@ CHECK_HELP = {
     "ssimulacra2": "the JPEG XL authors' perceptual score, colour and several scales "
                    "(needs libjxl-devtools)"}
 DEFAULT_CHECKS = ("luma", "texture")
+# A batch from before the checks were selectable was judged on brightness only.
+LEGACY_CHECKS = ("luma",)
 
 # Floors per tier for the checks beyond luma (whose floors are TIERS).
 #   texture, texture_low: from the user's eye at 1:1 on a detailed camera photo
@@ -153,7 +155,7 @@ def parse_checks(v):
         return DEFAULT_CHECKS
     names = v.replace(",", "+").split("+") if isinstance(v, str) else list(v)
     out = tuple(c for c in CHECKS if c in {n.strip().lower() for n in names})
-    return out or ("luma",)
+    return out or LEGACY_CHECKS
 
 
 def checks_text(checks):
@@ -161,8 +163,10 @@ def checks_text(checks):
 
 
 MIN_SAVING = 15            # % a lossy result must save (the app's MAX_KEEP_FRACTION 0.85)
+DEFAULT_Q = 80             # encoder quality of the "Custom" choice until one is typed
 LOSSLESS_MIN_SAVING = 5    # % a lossless one must save: it costs no quality at all
 VERIFY_SLACK = 0.005       # the full file may score this much under its mosaic
+TOOL_TIMEOUT = 600         # s for one external tool run (cjxl, djxl, exiftool, ssimulacra2)
 # The same for each check's score (de99: over, it is a ceiling).
 SLACK = {"ssim": VERIFY_SLACK, "de99": 0.3, "texture": 0.02,
          "texture_low": 0.03, "s2": 1.0}
@@ -176,6 +180,7 @@ LUMA_UNDER_TEXTURE = {"high": 0.970, "balanced": 0.955, "small": 0.940}
 VERIFY_RETRIES = 2         # full-photo check failed: encode again this many times, higher q
 MAX_TRIALS = 7
 TILE, GRID = 256, 4
+TILES = GRID * GRID        # tiles in the mosaic the quality search measures
 JXL_EFFORT = 7             # libjxl's default ("squirrel"), as in the app
 
 # =============================================================== inspection
@@ -530,10 +535,7 @@ def to_lab(px):
     if _SRGB_LIN is None:
         c = np.arange(256, dtype=np.float64) / 255
         _SRGB_LIN = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4).astype(np.float32)
-    rgb = px[..., :3]
-    if px.shape[2] == 4:
-        a = px[..., 3:4].astype(np.uint16)
-        rgb = ((rgb * a + 255 * (255 - a)) // 255).astype(np.uint8)
+    rgb = _on_white(px)
     lin = _SRGB_LIN[rgb]
     m = np.array([[0.4124564, 0.3575761, 0.1804375],
                   [0.2126729, 0.7151522, 0.0721750],
@@ -590,6 +592,9 @@ def ciede2000(lab1, lab2):
 
 # ---- texture (the "texture" check): the GIF Shrink app's local-contrast measure
 
+BLUR_AREA = 25          # pixels in the 5x5 box blur the texture residual is measured against
+DE_PERCENTILE = 99      # colour: the ΔE2000 of the worst (100 - this)% of pixels
+TEXTURE_LOW_PERCENTILE = 10  # "worst areas": this percentile of the per-block texture kept
 TEXTURE_BLOCK = 32      # px: texture is judged block by block, so a smoothed area shows
 TEXTURE_MIN = 3.0       # mean |Y - blur| a block needs to count as textured (grey levels)
 # Added to both sides of a block's ratio, in grey levels (as SSIM's C1, C2): a
@@ -613,7 +618,7 @@ def _residual_valid(p):
     r = c[5:] - c[:-5]
     c = np.zeros((r.shape[0], r.shape[1] + 1), np.int32)
     np.cumsum(r, 1, out=c[:, 1:])
-    return np.abs(25 * p[2:-2, 2:-2] - (c[:, 5:] - c[:, :-5]))
+    return np.abs(BLUR_AREA * p[2:-2, 2:-2] - (c[:, 5:] - c[:, :-5]))
 
 
 def texture_blocks(y, n=TEXTURE_BLOCK, stripe=512):
@@ -640,17 +645,17 @@ class TextureRef:
 
     def __init__(self, y):
         self.bs = texture_blocks(y)
-        self.mask = self.bs >= TEXTURE_MIN * 25 * TEXTURE_BLOCK * TEXTURE_BLOCK
+        self.mask = self.bs >= TEXTURE_MIN * BLUR_AREA * TEXTURE_BLOCK * TEXTURE_BLOCK
 
     def kept(self, y):
         a = self.bs[self.mask]
         if a.size == 0:               # nothing textured: nothing to lose
             return {"texture": 1.0, "texture_low": 1.0, "textured": 0.0}
         b = texture_blocks(y)[self.mask]
-        k = TEXTURE_K * 25 * TEXTURE_BLOCK * TEXTURE_BLOCK
+        k = TEXTURE_K * BLUR_AREA * TEXTURE_BLOCK * TEXTURE_BLOCK
         ratios = (b + k) / (a + k)
         return {"texture": round(float(b.sum() / a.sum()), 4),
-                "texture_low": round(float(np.percentile(ratios, 10)), 4),
+                "texture_low": round(float(np.percentile(ratios, TEXTURE_LOW_PERCENTILE)), 4),
                 "textured": round(float(self.mask.mean()), 3)}
 
 
@@ -695,7 +700,8 @@ class Judge:
         if "luma" in self.checks and sc["ssim"] < floor("ssim"):
             return f"SSIM {sc['ssim']:.4f}, under {floor('ssim'):.3f}"
         if "color" in self.checks and sc["de99"] > floor("de99"):
-            return (f"colour difference ΔE2000 {sc['de99']:.2f} (worst 1% of pixels), over "
+            return (f"colour difference ΔE2000 {sc['de99']:.2f} (worst {100 - DE_PERCENTILE}% "
+                    "of pixels), over "
                     f"{floor('de99'):g}")
         if "texture" in self.checks:
             if sc["texture"] < floor("texture"):
@@ -712,7 +718,7 @@ class Judge:
         try:
             Image.fromarray(_on_white(b_px)).save(b_path)
             r = subprocess.run([_tool("ssimulacra2"), a_path, b_path], capture_output=True,
-                               text=True, timeout=600, creationflags=NO_WINDOW)
+                               text=True, timeout=TOOL_TIMEOUT, creationflags=NO_WINDOW)
             try:
                 return round(float(r.stdout.split()[-1]), 2)
             except (IndexError, ValueError):
@@ -737,7 +743,7 @@ class Judge:
         sc = {"ssim": round(self.y_ref.score(y), 5)}
         if "color" in self.checks:
             de = ciede2000(self.lab_ref, to_lab(dec[::2, ::2]))
-            sc["de99"] = round(float(np.percentile(de, 99)), 2)
+            sc["de99"] = round(float(np.percentile(de, DE_PERCENTILE)), 2)
         if "texture" in self.checks:
             sc.update(self.tex_ref.kept(y))
         if "ssimulacra2" in self.checks:
@@ -759,7 +765,7 @@ class Judge:
             de = np.concatenate([ciede2000(to_lab(px[y:y + n, x:x + n]),
                                            to_lab(out[y:y + n, x:x + n])).ravel()
                                  for x, y, n in ts])
-            sc["de99"] = round(float(np.percentile(de, 99)), 2)
+            sc["de99"] = round(float(np.percentile(de, DE_PERCENTILE)), 2)
         if "texture" in self.checks:
             sc.update(TextureRef(luma(px)).kept(luma(out)))
         if "ssimulacra2" in self.checks:
@@ -773,6 +779,8 @@ class Judge:
 
 
 def _on_white(px):
+    """RGB of px, any transparency composited on white (as the app's Ssim.kt and
+    the colour check do, and what a format without alpha gets)."""
     if px.shape[2] != 4:
         return np.ascontiguousarray(px[..., :3])
     a = px[..., 3:4].astype(np.uint16)
@@ -856,7 +864,7 @@ def _tool(name):
     return shutil.which(name)
 
 
-def _run(cmd, timeout=600):
+def _run(cmd, timeout=TOOL_TIMEOUT):
     r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
                        timeout=timeout, creationflags=NO_WINDOW)
     if r.returncode != 0:
@@ -954,10 +962,7 @@ def preview_png(path, width=None):
                 c.close()
         else:
             return None
-        if px.shape[2] == 4:                    # over white
-            a = px[..., 3:4].astype(np.uint16)
-            px = ((px[..., :3] * a + 255 * (255 - a)) // 255).astype(np.uint8)
-        im = Image.fromarray(px)
+        im = Image.fromarray(_on_white(px))
         if width and im.width > width:
             im = im.resize((width, max(1, round(im.height * width / im.width))),
                            Image.LANCZOS, reducing_gap=3.0)
@@ -1223,7 +1228,8 @@ def encode_photo(src, part, opts, step=lambda what: None, exif=None, codec=None)
 
     Returns a dict: status ("done", "skipped", "not_worth_it", "failed"),
     reason, out_size, width, height, plan, q, ssim, exact, trials, flags,
-    notes, secs. Only "done" leaves part behind.
+    notes, secs, scores, checks, verify_retries (full-photo re-encodes after a
+    failed final check). Only "done" leaves part behind.
     """
     t0 = time.time()
     res = {"status": "failed", "reason": None, "out_size": None, "plan": None, "q": None,
@@ -1295,8 +1301,7 @@ def _encode_photo(src, part, opts, step, exif, codec, res):
     step("decoding")
     px, icc = decode_source(src, info)
     if px.shape[2] == 4 and not FORMATS[target]["alpha"]:
-        a = px[..., 3:4].astype(np.uint16)
-        px = ((px[..., :3] * a + 255 * (255 - a)) // 255).astype(np.uint8)
+        px = _on_white(px)
         res["flags"].append("flattened")
         res["notes"].append(f"transparency filled with white ({FORMATS[target]['label']} has none)")
     h, w = px.shape[:2]
@@ -1337,7 +1342,7 @@ def _encode_photo(src, part, opts, step, exif, codec, res):
             return
         q = best[0]
     elif plan == "custom":
-        q = int(opts.get("q") or 80)
+        q = int(opts.get("q") or DEFAULT_Q)
     else:
         q = None
     res["q"] = q
@@ -1369,7 +1374,7 @@ def _encode_photo(src, part, opts, step, exif, codec, res):
         nq = min(hi, q + max(2, (hi - q + 1) // 2))
         res["notes"].append(f"q{q} failed the full-photo check ({res['reason']}); "
                             f"encoded again at q{nq}")
-        res["retries"] = attempt + 1
+        res["verify_retries"] = attempt + 1    # not the video "retries" setting
         q = res["q"] = nq
     _keep_if_worth(src, part, res, opts.get("lossless_min_saving", LOSSLESS_MIN_SAVING)
                    if plan == "lossless" else opts.get("min_saving", MIN_SAVING))
@@ -1447,7 +1452,7 @@ def _same_pixels_16(src, part, codec):
     try:
         _run([_tool("djxl"), part, back, f"--num_threads={codec.threads}", "--quiet"])
         r = subprocess.run([_tool("magick"), "compare", "-metric", "AE", src, back, "null:"],
-                           capture_output=True, text=True, timeout=600)
+                           capture_output=True, text=True, timeout=TOOL_TIMEOUT)
         words = (r.stderr or r.stdout).split()     # "0" or "0 (0)": pixels that differ
         try:
             diff = float(words[0])
@@ -1620,6 +1625,8 @@ def _tree_rss(pid):
 # A batch whose photos go to several formats is sized for the heaviest.
 BYTES_PER_PIXEL = {"webp": 25, "heic": 34, "jxl": 46}
 WORKER_BASE = 60 << 20
+MEMORY_SHARE = 0.6         # of the free memory photos in flight may take
+TYPICAL_MEGAPIXELS = 12.0  # a phone photo: the size assumed when none is known
 
 
 def mem_available():
@@ -1641,7 +1648,7 @@ def photo_memory(megapixels, targets=None):
     return WORKER_BASE + int(megapixels * 1e6 * max(BYTES_PER_PIXEL[t] for t in targets))
 
 
-def max_workers_for_memory(megapixels, share=0.6, targets=None):
+def max_workers_for_memory(megapixels, share=MEMORY_SHARE, targets=None):
     """How many photos of this size fit in `share` of the free memory: the
     desktop keeps the rest. None when the free memory is unknown (Windows)."""
     avail = mem_available()
@@ -1660,7 +1667,7 @@ def split_threads(budget, workers):
             for k in range(workers)]
 
 
-def auto_workers(cpu_budget, megapixels=12.0, targets=None):
+def auto_workers(cpu_budget, megapixels=TYPICAL_MEGAPIXELS, targets=None):
     """Photos at once when the setting is Automatic: one per CPU thread of the
     batch's budget, as few as the free memory allows. Measured on 12 MP
     photos, 2026-12-15 (PHOTO_NOTES.md): for every format, more photos with
@@ -1680,7 +1687,7 @@ def _megapixels(path):
         i = inspect(path)
         return i.width * i.height / 1e6
     except (OSError, NotAnImage):
-        return 12.0
+        return TYPICAL_MEGAPIXELS
 
 
 def list_photos(root):
@@ -1697,16 +1704,16 @@ def bench_once(photos, workers, opts, outdir, cpu_threads=0):
     try:
         import cpulimit
         budget = cpulimit.resolve(cpu_threads)
-        keep = cpulimit.cpus_to_keep(budget)
+        keep, nice = cpulimit.cpus_to_keep(budget), cpulimit.NICE
     except ImportError:
-        budget, keep = os.cpu_count(), None
+        budget, keep, nice = os.cpu_count(), None, 10
     per = split_threads(budget, workers)
     o = dict(opts)
 
     def preexec():
         if keep and hasattr(os, "sched_setaffinity"):
             os.sched_setaffinity(0, keep)
-        os.nice(10)
+        os.nice(nice)
 
     for p in photos:                         # same start for every run: files in the page cache
         with open(p, "rb") as f:
@@ -1839,7 +1846,7 @@ def calibrate(photos, targets, checks, threads=4, report=print):
                 scorer = Judge(every, "balanced", codec=codec)
                 scorer.setup(mos)
                 if fmt == "jpeg":
-                    for q in (95, 90, 80):
+                    for q in sorted(TIER_JPEG_Q.values(), reverse=True):
                         bio = io.BytesIO()
                         Image.fromarray(mos).save(bio, "JPEG", quality=q)
                         dec = np.asarray(Image.open(io.BytesIO(bio.getvalue())).convert("RGB"))
@@ -1893,7 +1900,8 @@ def calibration_table(rows, checks):
            f"{'worst areas':>13}  {'ΔE2000 p99':>11}  {'ssimulacra2':>12}  "
            f"{'new q':>5} {'size':>6} {'fails':>5}"]
     for fmt in ["jpeg"] + sorted({r["fmt"] for r in rows} - {"jpeg"}):
-        tiers = ("q95", "q90", "q80") if fmt == "jpeg" else tuple(TIERS)
+        tiers = (tuple(f"q{q}" for q in sorted(TIER_JPEG_Q.values(), reverse=True))
+                 if fmt == "jpeg" else tuple(TIERS))
         for t in tiers:
             rs = [r for r in rows if r["fmt"] == fmt and r["tier"] == t]
             if not rs:
@@ -1928,7 +1936,8 @@ def main(argv=None):
         s.add_argument("--target", choices=list(FORMATS), default="webp")
         g = s.add_mutually_exclusive_group()
         g.add_argument("--tier", choices=list(TIERS), default="balanced",
-                       help="SSIM the result must keep: small 0.955, balanced 0.970, high 0.985")
+                       help="SSIM the result must keep: "
+                            + ", ".join(f"{t} {v:.3f}" for t, v in TIERS.items()))
         g.add_argument("--ssim", type=float, help="an explicit SSIM target instead of a tier")
         g.add_argument("--q", type=int, help="a fixed encoder quality: no search, no SSIM floor")
         g.add_argument("--lossless", action="store_true",

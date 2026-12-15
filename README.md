@@ -603,13 +603,34 @@ before anything is replaced. The defaults were measured on this library; see
 ```
 
 1. **Source**: pick a folder and decide **which files to examine**:
-   subfolders or not, which file types (all 28 video extensions by default,
+   subfolders or not, **which subfolders** (**Choose subfolders…**, below),
+   which file types (all 28 video extensions by default,
    or "camera & phone only"; **Photos**: `.jpg .jpeg .jpe .png`, ticked by
    default), and a size below which files are skipped: videos 1 MB, photos
    0 (every size: web downloads and screenshots are small). Already modern
    photos (HEIC, WebP, JPEG XL, AVIF) are not offered. Hidden files and
    folders, including vidshrink's own `.vidshrink` staging, are always
    skipped.
+
+   **Choose subfolders…** opens the folder tree under the chosen folder
+   (on the PC, or on the phone), with tick boxes and each folder's number
+   of videos and photos and its size:
+   - Ticking a folder takes everything in it, including its subfolders
+     and any subfolders added later.
+   - A folder with both files and subfolders gets a **Files directly in …**
+     row, so its own files can be taken without its subfolders.
+   - Filter by name, Tick all / Untick all; the line at the bottom adds up
+     what is ticked. Only folders holding files of the ticked types are
+     listed.
+
+   The choice is remembered for that folder: pick another folder and it
+   is back to all subfolders, until you choose. Analyse names the choice
+   ("chosen subfolders: Camera, Screenshots and 3 more"). On a phone only
+   the chosen subfolders are copied, and copies from other subfolders are
+   kept: a later batch can take another part of the same folder without
+   copying the first part again. Reading a big SD card's folder list takes
+   20–40 s (86,000 files); the list is reused for 10 minutes, and the
+   phone's **Refresh** reads it again.
 2. **Analyse**: every examined video is opened with ffprobe and counts only if
    it holds a real video stream, whatever its extension. Photos are read from
    their headers only: JPEG quality (estimated from the quantisation table),
@@ -641,10 +662,15 @@ before anything is replaced. The defaults were measured on this library; see
    listed); quality High/Balanced/Small or a custom number; speed; optional
    downscale (**Resolution**, see below); **Retry if saving under … kept
    only at VMAF ≥** and **Quality check (VMAF)** (see step 5); **files at
-   once** (Automatic = 2); **CPU
-   threads**: how many logical CPUs the whole batch may use (Automatic = all
-   but two, 14 of 16 here), at low priority, so the computer stays usable
-   during a long batch.
+   once** (Automatic = 2). **CPU threads**, in its own **This computer**
+   box because videos and photos both use it (it shows for a photos-only
+   batch too): how many logical CPUs the whole batch may use (Automatic =
+   all but two, 14 of 16 here), at low priority, so the computer stays
+   usable during a long batch.
+   - The page and the batch's summaries speak only of what the batch holds:
+     a photos-only batch shows no video format, encoder, VMAF or video size
+     floor, and its Encode header reads "Photos: JPEG → HEIC (quality
+     balanced, checks: …)"; the PNG row hides when there are no PNGs.
    - Every new batch starts at **Keep original size** and **VMAF ≥ 90**:
      neither a downscale nor a lowered quality floor picked for the previous
      batch carries over. Going back and forth while setting up the same batch
@@ -828,6 +854,7 @@ The same batches are scriptable, and are shared with the GUI:
 ./vidshrink.py new ~/Videos/Big --vmaf retries          # score only the stronger re-encodes: much faster
 ./vidshrink.py new ~/Videos/S22 --target av1 --no-playback-check   # encode 2400×1080 as AV1 anyway
 ./vidshrink.py scan ~/Pictures --types photos --list     # photos: JPEG quality, rotation, what stays
+./vidshrink.py new ~/phone/DCIM --only Camera --only Screenshots   # only these subfolders (and what is in them)
 ./vidshrink.py new ~/Pictures --types photos            # JPEG -> lossless JPEG XL, PNG -> lossless JPEG XL
 ./vidshrink.py new ~/phone/Camera --photo-jpeg heic --photo-png webp-lossless   # phone-friendly
 ./vidshrink.py new ~/Pictures --photo-jpeg webp --photo-quality high            # lossy, SSIM 0.985, texture 98%
@@ -981,16 +1008,20 @@ at once. Full tables: PHOTO_NOTES.md.
 
 On the **Source** page, pick **Phone over USB (adb)** instead of a folder.
 Then choose the phone, a folder on it (common ones like Camera, Movies,
-Download and WhatsApp Video are offered, or use **Browse…**), and where the
-local copy goes (default `~/Videos/vidshrink-phone/<model>-<serial>/…`).
+Download and WhatsApp Video are offered, or use **Browse…**), optionally
+some of its subfolders (**Choose subfolders…**, e.g. a few albums of the
+SD card's `DCIM`), and where the local copy goes (default
+`~/Videos/vidshrink-phone/<model>-<serial>/…`).
 After that the wizard runs as usual:
 
 - **Analyse** first copies the folder's videos and photos (the file types
-  ticked on the Source page) to the PC (`adb pull`, dates kept), then
-  analyses the copy. The copy is resumable. Running it again only
-  fetches videos that are new or changed on the phone, and drops local copies
-  of videos you deleted on the phone. About 33 MB/s over USB 2, so roughly 5
-  minutes for 9 GB.
+  ticked on the Source page, each kind above its own size floor) to the PC
+  (`adb pull`, dates kept), then analyses the copy. The copy is resumable.
+  Running it again only fetches files that are new or changed on the phone,
+  and drops local copies of files you deleted on the phone. About 33 MB/s
+  over USB 2, so roughly 5 minutes for 9 GB. Small files are limited by the
+  number of files instead: each `adb pull` costs about 28 ms, so 8,700
+  photos of ~200 KB took 6.5 minutes.
 - **Apply** applies the decisions to the copy, then sends the results back:
   - a replaced video is overwritten on the phone, and `X.MOV` becomes `X.mp4`
     with the `.MOV` deleted; a photo likewise: `IMG_1.jpg` becomes
@@ -1089,13 +1120,20 @@ From the CLI, `run` prints HELD for those files, and `choose` asks per file
 From a terminal, `phonesync.py` does the copy and send-back around the CLI:
 
 ```bash
-./phonesync.py pull DCIM/Camera ~/phone/Camera       # -r for sub-folders, --min-mb N
+./phonesync.py pull DCIM/Camera ~/phone/Camera       # -r for sub-folders, --min-size 5M
+./phonesync.py pull DCIM ~/phone/DCIM --only Camera --only Screenshots   # chosen sub-folders
 ./vidshrink.py new ~/phone/Camera --run              # then review + apply as usual
 ./phonesync.py status ~/phone/Camera                 # what push would change
 ./phonesync.py push ~/phone/Camera                   # --drop-local: then delete synced copies
 ./phonesync.py copies                                # every local copy, incl. leftovers
 ./phonesync.py copies --delete ~/phone/Camera        # refused while a batch uses it
 ```
+
+`pull` takes the same size floors as the wizard's Source page and `new`:
+`--min-size` for videos (default 1 MB) and `--photo-min-size` for photos
+(default: every size), in 500K / 5M / 1G form. Its `--dry-run`, the
+wizard's phone count and the copy itself all apply one rule
+(`phonesync.wanted`), so the count shown is what gets copied.
 
 Mounting the phone over MTP doesn't work well for this; see
 [VIDSHRINK_NOTES.md](VIDSHRINK_NOTES.md#phones-adb-not-mtp).

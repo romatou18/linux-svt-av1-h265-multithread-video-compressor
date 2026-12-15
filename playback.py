@@ -43,7 +43,8 @@ GENERIC = {
                           "bps": 245760, "fps": None, "bitrate": 40000000}]},
 }
 
-# Common sizes, to say what does play ("up to 1080p at 30 fps").
+# Common sizes, to say what does play ("up to 1080p at 30 fps"), at this frame rate.
+REFERENCE_FPS = 30
 COMMON = ((3840, 2160), (2560, 1440), (1920, 1080), (1280, 720), (854, 480))
 
 
@@ -137,9 +138,9 @@ def decoder_for(decoders, width, height, fps=0.0, bitrate=0):
 
 
 def largest_common(decoders, landscape):
-    """The biggest common size (and orientation) declared at 30 fps, as '1080p'."""
+    """The biggest common size (and orientation) declared at REFERENCE_FPS, as '1080p'."""
     for w, h in COMMON:
-        if decoder_for(decoders, *((w, h) if landscape else (h, w)), 30):
+        if decoder_for(decoders, *((w, h) if landscape else (h, w)), REFERENCE_FPS):
             return f"{h}p"
     return None
 
@@ -157,10 +158,16 @@ def warning(profile, codec, width, height, fps=0.0, bitrate=0):
         return f"{profile['device']} has no {name} decoder at all"
     if decoder_for(decs, width, height, fps, bitrate):
         return None
-    most = largest_common(decs, width >= height)
+    most = limit_text(decs, width >= height)
     return (f"{name} at {width}×{height}, {round(fps) if fps else '?'} fps is above what "
             f"{profile['device']} declare{'' if profile.get('plural') else 's'} for {name}"
-            + (f" (up to {most} at 30 fps)" if most else ""))
+            + (f" ({most})" if most else ""))
+
+
+def limit_text(decoders, landscape=True):
+    """'up to 1080p at 30 fps' for these decoders, or "" if no common size fits."""
+    most = largest_common(decoders, landscape)
+    return f"up to {most} at {REFERENCE_FPS} fps" if most else ""
 
 
 # What the warning means, for the review.

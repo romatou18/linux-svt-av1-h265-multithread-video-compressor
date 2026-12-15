@@ -19,6 +19,7 @@ import os
 
 IS_WINDOWS = os.name == "nt"
 NICE = 10            # below normal: interactive programs win any contention
+SPARE = 2            # logical CPUs "automatic" leaves free: one whole core when hyper-threaded
 
 
 def total():
@@ -26,9 +27,10 @@ def total():
 
 
 def default():
-    """All but two logical CPUs (one whole core on a hyper-threaded CPU)."""
+    """All but SPARE logical CPUs (one whole core on a hyper-threaded CPU); one
+    spare on a small machine."""
     n = total()
-    return n - 2 if n > 4 else max(1, n - 1)
+    return n - SPARE if n > 2 * SPARE else max(1, n - 1)
 
 
 def resolve(threads):

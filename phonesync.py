@@ -39,7 +39,9 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from vidshrink_core import VIDEO_EXTS, NO_WINDOW, IS_WINDOWS  # noqa: E402
+from vidshrink_core import (VIDEO_EXTS, NO_WINDOW, IS_WINDOWS, norm_only, selected,  # noqa: E402
+                            human, hms, size_floor, count_text, parse_size,
+                            VIDEO_EXAMINE_MIN, PHOTO_EXAMINE_MIN)
 import imgshrink  # noqa: E402
 
 # What a phone copy holds: videos, the JPEG and PNG photos vidshrink takes,
@@ -56,15 +58,14 @@ COMMON_FOLDERS = ("DCIM/Camera", "DCIM", "Movies", "DCIM/Screen recordings", "Do
                   "Telegram/Telegram Video")
 
 
+# Measured on a Galaxy A34 over USB 2 (adb pull), 2026-12; USB 3 phones go faster.
+USB2_RATE = 33e6            # bytes/s, for time estimates
+LOCAL_SPARE = 1 << 30       # disk space a copy always leaves free on the PC
+PHONE_FIND_TIMEOUT = 900    # s for one `find` over a phone folder (86,000 files: 21-40 s)
+
+
 class PhoneError(Exception):
     pass
-
-
-def human(n):
-    for unit in ("B", "KB", "MB", "GB"):
-        if abs(n) < 1024 or unit == "GB":
-            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
-        n /= 1024
 
 
 def sh(*words):
@@ -125,6 +126,7 @@ def devices():
 class Phone:
     def __init__(self, serial, model=""):
         self.serial, self.model = serial, model
+        self._printf = None               # does the phone's find know -printf?
 
     def adb(self, *args, timeout=None):
         return _run(["-s", self.serial] + list(args), timeout=timeout)
@@ -200,8 +202,19 @@ class Phone:
         '/'), hidden folders skipped (.thumbnails, .trashed-*, .pending-*:
         Android's own)."""
         depth = "" if recursive else "-maxdepth 1"
-        out = self.shell(f"find -H {sh(root)} {depth} -type f -exec stat -c '%s %Y %n' {{}} + "
-                         "2>/dev/null; true", timeout=600)
+        # One find printing size, time and path. NOT `-exec stat {} +`: toybox
+        # 0.8.12 (Android 14) silently ran it on a fraction of the files (7,359
+        # lines for 86,734 files on an SD card's DCIM). Older finds without
+        # -printf: the same through xargs -0.
+        if self._printf is None:
+            self._printf = self.shell("find /sdcard -maxdepth 0 -printf Y 2>/dev/null; "
+                                      "true").strip() == "Y"
+        if self._printf:
+            cmd = f"find -H {sh(root)} {depth} -type f -printf '%s %T@ %p\\n'"
+        else:
+            cmd = (f"find -H {sh(root)} {depth} -type f -print0 | "
+                   "xargs -0 stat -c '%s %Y %n'")
+        out = self.shell(cmd + " 2>/dev/null; true", timeout=PHONE_FIND_TIMEOUT)
         found = {}
         prefix = root.rstrip("/") + "/"
         for line in out.splitlines():
@@ -211,7 +224,10 @@ class Phone:
             rel = parts[2][len(prefix):]
             if any(c.startswith(".") for c in rel.split("/")) or not is_media(rel):
                 continue
-            found[rel] = (int(parts[0]), int(parts[1]))
+            try:
+                found[rel] = (int(parts[0]), int(float(parts[1])))   # whole seconds, as %Y
+            except ValueError:
+                continue
         return found
 
     list_videos = list_media          # the name before photos came in
@@ -347,13 +363,20 @@ def _tree_bytes(path):
     return total
 
 
+def media_counts(local):
+    """{"videos", "photos"} held locally (counted apart: never "N videos" for photos)."""
+    rels = local_media(local)
+    photos = sum(1 for r in rels if r.lower().endswith(imgshrink.IMAGE_EXTS + imgshrink.OUTPUT_EXTS))
+    return {"videos": len(rels) - photos, "photos": photos}
+
+
 def copy_info(local, man=None):
-    """What a local copy holds: {"videos", "video_bytes", "bytes", "pending",
-    "pending_gain", "sent", "files"}."""
+    """What a local copy holds: {"videos", "photos", "media_bytes", "bytes",
+    "pending", "pending_gain", "sent", "files"}."""
     man = man or load_manifest(local) or {"files": {}}
-    n_vid, b_vid = local_bytes(local)
+    _, b_media = local_bytes(local)
     n_pend, gain = pending(local) if man.get("remote_root") else (0, 0)
-    return {"videos": n_vid, "video_bytes": b_vid, "bytes": _tree_bytes(local),
+    return {**media_counts(local), "media_bytes": b_media, "bytes": _tree_bytes(local),
             "pending": n_pend, "pending_gain": gain, "files": len(man["files"]),
             "sent": sum(1 for m in man["files"].values() if m.get("local") is False)}
 
@@ -396,7 +419,7 @@ def list_copies(bases=()):
                "remote_root": e.get("remote_root", ""), "base": e.get("base"),
                "created": e.get("created", ""), "damaged": damaged, "busy": p in _BUSY}
         if damaged:
-            row.update(videos=len(local_media(p)), video_bytes=0, bytes=_tree_bytes(p),
+            row.update(**media_counts(p), media_bytes=0, bytes=_tree_bytes(p),
                        pending=0, pending_gain=0, files=0, sent=0)
         else:
             row.update(copy_info(p, man))
@@ -409,21 +432,43 @@ def list_copies(bases=()):
 # ---------------------------------------------------------------- pull
 
 def pull(phone, remote_root, local, exts=None, min_size=0, recursive=True,
-         on_event=None, cancel=None, base=None):
-    """Copy the phone folder's videos into local (dates kept). Resumable: what is
-    already here, unchanged on the phone, is not copied again. Local copies whose
-    original was deleted on the phone are removed, unless vidshrink changed them.
-    local is recorded in the registry (with base, the folder that holds copies)
-    before anything is copied.
+         on_event=None, cancel=None, base=None, only=None, photo_min_size=None):
+    """Copy the phone folder's videos and photos into local (dates kept).
+    Resumable: what is already here, unchanged on the phone, is not copied again.
+    Local copies whose original was deleted on the phone are removed, unless
+    vidshrink changed them. local is recorded in the registry (with base, the
+    folder that holds copies) before anything is copied.
+
+    only: a choice of subfolders (vidshrink_core.norm_only), relative to
+    remote_root; copies outside it are left alone, never removed.
+    min_size: the smallest video copied; photo_min_size: the smallest photo
+    (None = min_size). Photos have their own floor: web downloads are mostly
+    100-500 KB, and the video floor (MBs) would leave every one on the phone.
 
     Returns {"found", "pulled", "bytes", "skipped", "removed", "conflicts",
              "errors", "cancelled"}.
     """
     with _busy(local):
-        return _pull(phone, remote_root, local, exts, min_size, recursive, on_event, cancel, base)
+        return _pull(phone, remote_root, local, exts, min_size, recursive, on_event, cancel, base,
+                     norm_only(only) if recursive else None,
+                     min_size if photo_min_size is None else photo_min_size)
 
 
-def _pull(phone, remote_root, local, exts, min_size, recursive, on_event, cancel, base):
+def wanted(found, exts=None, min_size=0, photo_min_size=None, only=None):
+    """The files of a phone listing ({rel: (size, mtime)}) that a pull copies: in
+    the subfolder choice, of the ticked types, and at least the video floor
+    (videos) or the photo floor (photos; None = the video floor). One rule for
+    the copy, its dry run and the wizard's count, so they cannot disagree."""
+    want = {e.lower() for e in exts} if exts else None
+    pf = min_size if photo_min_size is None else photo_min_size
+    return {r: v for r, v in found.items()
+            if selected(r, only)
+            and (want is None or os.path.splitext(r)[1].lower() in want)
+            and v[0] >= size_floor(r, min_size, pf)}
+
+
+def _pull(phone, remote_root, local, exts, min_size, recursive, on_event, cancel, base, only,
+          photo_min_size):
     on_event = on_event or (lambda e: None)
     root = normalize_remote(remote_root)
     if not phone.is_dir(root):
@@ -436,16 +481,15 @@ def _pull(phone, remote_root, local, exts, min_size, recursive, on_event, cancel
                   "remote_root": root, "files": {}}
     save_manifest(local, man)
     register_copy(local, man, base)
-    want = {e.lower() for e in exts} if exts else None
 
     on_event({"type": "list", "root": root})
-    found = phone.list_media(root, recursive)
+    found = {r: v for r, v in phone.list_media(root, recursive).items() if selected(r, only)}
     res = {"found": len(found), "pulled": 0, "bytes": 0, "skipped": 0, "done_before": 0,
            "removed": 0, "conflicts": [], "errors": [], "cancelled": False}
 
     # Deleted on the phone since an earlier pull: drop the copy unless it changed here.
     for rel, m in list(man["files"].items()):
-        in_scope = recursive or "/" not in rel
+        in_scope = (recursive or "/" not in rel) and selected(rel, only)
         if not in_scope or rel in found:
             continue
         lp = _local(local, rel)
@@ -458,9 +502,9 @@ def _pull(phone, remote_root, local, exts, min_size, recursive, on_event, cancel
     save_manifest(local, man)
 
     todo = []
-    for rel, (size, mtime) in sorted(found.items()):
-        if (want and os.path.splitext(rel)[1].lower() not in want) or size < min_size:
-            continue
+    # found: everything on the phone in the choice (the removal pass above must
+    # see files under the floors too); this copies what the criteria take.
+    for rel, (size, mtime) in sorted(wanted(found, exts, min_size, photo_min_size).items()):
         known = man["files"].get(rel)
         lp = _local(local, rel)
         if known and (known["size"], known["mtime"]) == (size, mtime):
@@ -478,54 +522,77 @@ def _pull(phone, remote_root, local, exts, min_size, recursive, on_event, cancel
 
     need = sum(s for _, s, _ in todo)
     free = shutil.disk_usage(local).free
-    if need > free - 1024 ** 3:
+    if need > free - LOCAL_SPARE:
         raise PhoneError(f"not enough disk space for the local copy: {human(need)} to copy, "
-                         f"{human(free)} free in {local} (keeping 1 GB spare)")
+                         f"{human(free)} free in {local} (keeping {human(LOCAL_SPARE)} spare)")
 
-    t0, done = time.time(), 0
-    for n, (rel, size, mtime) in enumerate(todo, 1):
-        if cancel and cancel.is_set():
-            res["cancelled"] = True
-            break
-        dst = _local(local, rel)
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        # Dot-named while in flight: vidshrink never lists a half-copied file.
-        part = os.path.join(os.path.dirname(dst), "." + os.path.basename(dst) + ".part")
-        proc = subprocess.Popen([adb_path(), "-s", phone.serial, "pull", "-a", f"{root}/{rel}", part],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-                                stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
-        while proc.poll() is None:
-            if cancel and cancel.is_set():
-                proc.terminate()
-                proc.wait()
-                break
-            cur = os.path.getsize(part) if os.path.exists(part) else 0
-            rate = (done + cur) / max(time.time() - t0, 0.001)
+    # Thousands of small photos: adb itself needs ~30 ms a file, so nothing here
+    # may cost more per file. No fixed sleep (the wait returns when adb does),
+    # progress at most 4 times a second, and the manifest (which grows with
+    # every file) written at most every 2 s and at the end. A crash loses at
+    # most 2 s of records: those files are copied again, nothing worse.
+    t0, done, saved_at, said_at = time.time(), 0, time.time(), 0.0
+
+    def progress(n, rel, cur, force=False):
+        nonlocal said_at
+        now = time.time()
+        if force or now - said_at >= 0.25:
+            said_at = now
+            rate = (done + cur) / max(now - t0, 0.001)
             on_event({"type": "pull", "n": n, "of": len(todo), "rel": rel, "done": done + cur,
                       "total": need, "rate": rate, "eta": (need - done - cur) / max(rate, 1)})
-            time.sleep(0.25)
-        err = proc.stderr.read() if proc.stderr else ""
-        got = os.path.getsize(part) if os.path.exists(part) else -1
-        if cancel and cancel.is_set():
-            if os.path.exists(part):
-                os.unlink(part)
-            res["cancelled"] = True
-            break
-        if proc.returncode != 0 or got != size:
-            if os.path.exists(part):
-                os.unlink(part)
-            res["errors"].append((rel, err.strip()[:200] or f"got {got} of {size} bytes"))
-            if not phone.connected():
-                raise PhoneError("the phone was disconnected; plug it back in and try again "
-                                 "(files copied so far are kept)")
-            continue
-        os.utime(part, (mtime, mtime))
-        os.replace(part, dst)
-        man["files"][rel] = {"size": size, "mtime": mtime}
+
+    try:
+        for n, (rel, size, mtime) in enumerate(todo, 1):
+            if cancel and cancel.is_set():
+                res["cancelled"] = True
+                break
+            dst = _local(local, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            # Dot-named while in flight: vidshrink never lists a half-copied file.
+            part = os.path.join(os.path.dirname(dst), "." + os.path.basename(dst) + ".part")
+            proc = subprocess.Popen([adb_path(), "-s", phone.serial, "pull", "-a", f"{root}/{rel}",
+                                     part],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                                    stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+            while True:
+                try:
+                    proc.wait(timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                if cancel and cancel.is_set():
+                    proc.terminate()
+                    proc.wait()
+                    break
+                progress(n, rel, os.path.getsize(part) if os.path.exists(part) else 0)
+            err = proc.stderr.read() if proc.stderr else ""
+            got = os.path.getsize(part) if os.path.exists(part) else -1
+            if cancel and cancel.is_set():
+                if os.path.exists(part):
+                    os.unlink(part)
+                res["cancelled"] = True
+                break
+            if proc.returncode != 0 or got != size:
+                if os.path.exists(part):
+                    os.unlink(part)
+                res["errors"].append((rel, err.strip()[:200] or f"got {got} of {size} bytes"))
+                if not phone.connected():
+                    raise PhoneError("the phone was disconnected; plug it back in and try again "
+                                     "(files copied so far are kept)")
+                continue
+            os.utime(part, (mtime, mtime))
+            os.replace(part, dst)
+            man["files"][rel] = {"size": size, "mtime": mtime}
+            done += size
+            res["pulled"] += 1
+            res["bytes"] = done
+            if time.time() - saved_at >= 2:
+                save_manifest(local, man)
+                saved_at = time.time()
+            progress(n, rel, 0, force=n == len(todo))
+    finally:
         save_manifest(local, man)
-        done += size
-        res["pulled"] += 1
-        res["bytes"] = done
     return res
 
 
@@ -693,8 +760,9 @@ def upload(phone, local_file, dest, mtime, overwrite):
 def clean_temps(phone, root):
     """Delete upload temps (.<name>.phonesync.tmp) a pulled cable or a crash left
     under root. Hidden, so the Gallery never showed them; they only took space."""
-    phone.shell(f"find -H {sh(root)} -type f -name '.*.phonesync.tmp' -exec rm -f {{}} + "
-                "2>/dev/null; true", timeout=600)
+    # -delete, not `-exec rm {} +` (toybox ran that on a fraction of the files).
+    phone.shell(f"find -H {sh(root)} -type f -name '.*.phonesync.tmp' -delete "
+                "2>/dev/null; true", timeout=PHONE_FIND_TIMEOUT)
 
 
 def push(local, on_event=None, cancel=None, serial=None):
@@ -805,27 +873,29 @@ def _cli_pull(a):
     local = os.path.abspath(os.path.expanduser(a.local))
     if a.dry_run:
         root = normalize_remote(a.remote)
-        found = phone.list_media(root, a.recursive)
+        only = norm_only(a.only)
+        a.recursive = a.recursive or bool(only)
+        found = {r: v for r, v in phone.list_media(root, a.recursive).items() if selected(r, only)}
         man = load_manifest(local) or {"files": {}}
-        todo = [(r, s) for r, (s, t) in sorted(found.items())
-                if s >= a.min_mb * 1048576
-                and (man["files"].get(r, {}).get("size"), man["files"].get(r, {}).get("mtime")) != (s, t)]
+        take = wanted(found, None, a.min_size, a.photo_min_size)
+        todo = [(r, s) for r, (s, t) in sorted(take.items())
+                if (man["files"].get(r, {}).get("size"), man["files"].get(r, {}).get("mtime")) != (s, t)]
         for r, s in todo:
             print(f"  would pull {r}  {human(s)}")
-        print(f"{root}: {len(found)} videos, {len(todo)} to pull ({human(sum(s for _, s in todo))})")
+        print(f"{root}: {len(found)} file(s), {len(todo)} to pull ({human(sum(s for _, s in todo))})")
         return
 
     def ev(e):
         if e["type"] == "pull":
             print(f"\r  [{e['n']}/{e['of']}] {human(e['done'])} of {human(e['total'])} "
-                  f"({human(e['rate'])}/s, {int(e['eta'] // 60)}:{int(e['eta'] % 60):02d} left)  ",
+                  f"({human(e['rate'])}/s, {hms(e['eta'])} left)  ",
                   end="", flush=True)
     try:
-        r = pull(phone, a.remote, local, min_size=int(a.min_mb * 1048576),
-                 recursive=a.recursive, on_event=ev)
+        r = pull(phone, a.remote, local, min_size=a.min_size, photo_min_size=a.photo_min_size,
+                 recursive=a.recursive or bool(a.only), on_event=ev, only=a.only)
     except PhoneError as e:
         sys.exit(str(e))
-    print(f"\n{r['found']} videos on the phone: pulled {r['pulled']} ({human(r['bytes'])}), "
+    print(f"\n{r['found']} file(s) on the phone: pulled {r['pulled']} ({human(r['bytes'])}), "
           f"{r['skipped']} already here"
           + (f", {r['done_before']} already sent back" if r["done_before"] else "")
           + (f", {r['removed']} removed (gone from the phone)"
@@ -905,7 +975,7 @@ def _cli_copies(a):
     for r in rows:
         users = batches_using(r["path"])
         print(f"{r['model'] or r['serial']}: {r['remote_root']}\n  {r['path']}\n"
-              f"  {human(r['bytes'])} -- {r['videos']} video(s) here, {r['sent']} sent back"
+              f"  {human(r['bytes'])} -- {count_text(r)} here, {r['sent']} sent back"
               + (f", {r['pending']} NOT SENT yet" if r["pending"] else "")
               + (", manifest unreadable" if r["damaged"] else "")
               + ("\n  used by: " + ", ".join(j.data["name"] for j in users) if users
@@ -919,11 +989,19 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--serial", help="adb serial when several phones are connected")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("pull", help="copy a phone folder's videos here, dates kept")
+    p = sub.add_parser("pull", help="copy a phone folder's videos and photos here, dates kept")
     p.add_argument("remote", help="phone folder, e.g. DCIM/Camera (relative = internal storage)")
     p.add_argument("local", help="local folder to fill (created if needed)")
     p.add_argument("-r", "--recursive", action="store_true", help="include sub-folders")
-    p.add_argument("--min-mb", type=float, default=0, help="skip videos smaller than this")
+    p.add_argument("--only", action="append", metavar="SUB",
+                   help="only this sub-folder of the phone folder and everything in it "
+                        "(repeatable; implies -r)")
+    # The same floors, units and defaults as the wizard's Source page and
+    # `vidshrink.py new`: videos and photos apart.
+    p.add_argument("--min-size", type=parse_size, default=VIDEO_EXAMINE_MIN, metavar="SIZE",
+                   help=f"skip videos smaller than this (500K, 5M, 1G; default {human(VIDEO_EXAMINE_MIN)})")
+    p.add_argument("--photo-min-size", type=parse_size, default=PHOTO_EXAMINE_MIN, metavar="SIZE",
+                   help="skip photos smaller than this (default: every size)")
     p.add_argument("--dry-run", action="store_true", help="list what would be pulled")
     for name, hlp in (("status", "show what push would change (changes nothing)"),
                       ("push", "send vidshrink's results back to the phone")):

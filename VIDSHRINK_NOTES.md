@@ -411,6 +411,15 @@ Tested 2026-12-08 on a Galaxy A34 (Android 16, USB 2), with synthetic clips in
   placeholder row with no size or date.
 - **`/sdcard` is a symlink.** `find /sdcard -mindepth 1 -maxdepth 1` lists
   nothing; `find -H` is needed.
+- **`find -exec stat {} +` lost most files (fixed 2026-12-15).** On the A34
+  (Android 14, toybox 0.8.12) it printed 7,359 lines for the 86,734 files
+  under the SD card's `DCIM`, silently, exit status hidden by `; true`.
+  Folders with subfolders were the ones hit, so "Include subfolders" looked
+  ignored. The phone listing now uses `find -printf '%s %T@ %p\n'` (one
+  process, 86,734 lines, 21–40 s), or `find -print0 | xargs -0 stat` where
+  `-printf` is missing (also complete; checked once per phone). Sizes and
+  dates match `stat` exactly, so existing copies are not fetched again. The
+  cleanup of upload temps uses `find -delete` for the same reason.
 - **Hidden files.** Android keeps `.trashed-*` and `.pending-*` files in
   DCIM/Camera (2 of 311 here). Both phonesync and vidshrink skip dot-names.
 
@@ -768,3 +777,114 @@ a batch made before the setting existed keeps `luma`. Each photo keeps `scores` 
 measured value) and `checks`; the history database stores them in `files.scores`
 (schema 2: a version 1 database gets the column on first open). Floors and
 measurements: [PHOTO_NOTES.md](PHOTO_NOTES.md#checks-beyond-brightness-2026-12-15).
+
+## Choosing subfolders (2026-12-15)
+
+The Source page's **Choose subfolders…** (CLI `--only SUB`, repeatable)
+limits a batch to some subfolders of the chosen folder.
+
+**How a choice is stored** (`vidshrink_core.norm_only`): a list of
+`[folder, deep]`, folders relative to the top folder (`""` is the top itself).
+- `deep`: the folder and everything below it, including subfolders added
+  later. A ticked folder in the tree.
+- not deep: only the files directly in the folder. The tree's "Files directly
+  in …" row.
+- `None`: everything. A choice that ends up covering the top folder deep
+  becomes `None`; a folder inside a deep one is dropped.
+
+`selected(rel, only)` decides for a file and `descend(dir, only)` for a
+folder; `scan(only=…)` does not even walk folders outside the choice.
+
+**Phone.**
+- The local copy still mirrors the top folder, and the manifest is unchanged.
+  `pull(only=…)` copies only chosen files.
+- A copy whose original was deleted on the phone is removed only if it is
+  inside the choice: a batch of one album must not delete the copies of
+  another.
+- The listing behind the tree and behind the Source page's file count is
+  shared and kept 10 minutes. Both may ask at once; the second waits for the
+  first. Refresh clears it.
+
+**The tree** (`SubfolderDialog`) is built from the same listing, so it shows
+only folders with files of the ticked types. On the SD card's `DCIM` (86,164
+media files, 644 rows) it is built in 0.34 s; a tick and recount takes under
+0.1 s.
+
+**The choice is remembered per top folder** (QSettings `subfolders`, with the
+folder it belongs to). Another folder, or "Include subfolders" off, means
+everything again (or the top folder only).
+
+**Limitation.** One top folder per batch. Folders on both the internal storage
+and the SD card cannot be combined in one batch yet: make two batches.
+
+
+## Photos from the phone: one size rule, and a faster copy (2026-12-15)
+
+**The bug.** A phone folder of 8,718 JPEGs (median 185 KB) gave "no valid
+photo". The copy (`phonesync.pull`) applied the Source page's *video* floor
+(5 MB then) to every file, so not one photo was copied; the count on the
+Source page used a third rule of its own. Now one function decides what a
+pull takes, `phonesync.wanted(found, exts, min_size, photo_min_size, only)`,
+and the copy, `pull --dry-run` and the wizard's phone count all call it.
+Each kind has its own floor (`core.size_floor`).
+
+**The copy speed.** Each file cost a fixed 0.25 s sleep while polling `adb
+pull`, plus a rewrite of the manifest (thousands of entries). Now the poll
+returns as soon as adb exits (`proc.wait(timeout=0.25)`), the manifest is
+written at most every 2 s and once at the end (`finally`), and progress
+events are capped at 4 a second. Measured on the same 8,718 photos (1.85 GB):
+399 s, about 28 ms per file, which is `adb pull`'s own start-up; batching
+several files per adb call gained little.
+
+**Photos-only batches spoke of video.** The settings summaries named the video
+target, the encoder, VMAF and the video size floor whatever the batch held.
+Now `core.contents(items)` counts the kinds and photo types, and every summary
+(`describe_settings`, `count_text`, `contents_text`, `photo_settings_text`,
+the GUI's Select/Format/Encode pages, `vidshrink.py new/status/scan`)
+names only what is there. The "already in another format" count compared
+photos with the video target: `Job.planned_target(item)` gives each item's
+own target.
+
+**Settings saved as lists.** QSettings stores an empty list as `@Invalid()`
+and returns a one-item list as a plain string, so unticking every type, or
+ticking just one, came back wrong. The ticked types are saved as JSON
+(`video_types`, `photo_types`; the old `exts`/`photo_exts` are read once).
+
+## One source per number (2026-12-15)
+
+Values used in several places now have one definition, and photo and video
+settings are kept apart:
+
+| what | where |
+|---|---|
+| video / photo / shared setting defaults | `core.VIDEO_SETTING_DEFAULTS`, `PHOTO_SETTING_DEFAULTS`, `SHARED_SETTING_DEFAULTS` (merged as `DEFAULT_SETTINGS`); the GUI's boxes and `vidshrink.py new` start from them |
+| photo formats per batch kind | `core.PHOTO_FORMAT_DEFAULTS` (was `PHOTO_DEFAULTS`) |
+| bounds of the numeric settings | `core.SETTING_RANGES` (the GUI's boxes; `vidshrink.py new` refuses values outside them) |
+| size floors | `core.VIDEO_EXAMINE_MIN` (1 MB) / `VIDEO_SELECT_MIN` (20 MB) / `PHOTO_EXAMINE_MIN` / `PHOTO_SELECT_MIN` (0); `core.size_floor(item, video_min, photo_min)` picks one |
+| quality / speed / encoder choices | `core.VIDEO_QUALITIES`, `SPEEDS` (from the encoder tables), `BACKENDS` |
+| saving percentage, downscale list | `core.saved_pct`, `core.downscale_lines` |
+| timeouts, minimum video length, mtime slack | `core.PROBE_TIMEOUT`, `PROBE_RETRY_TIMEOUT`, `TOOL_CHECK_TIMEOUT`, `MIN_VIDEO_DURATION`, `MTIME_SLACK` |
+| photo tiers' JPEG equivalents, tiles, percentiles, memory share | `imgshrink.TIER_JPEG_Q`, `TILES`, `DE_PERCENTILE`, `TEXTURE_LOW_PERCENTILE`, `BLUR_AREA`, `MEMORY_SHARE`, `TYPICAL_MEGAPIXELS`, `DEFAULT_Q`, `TOOL_TIMEOUT` |
+| CPUs left free | `cpulimit.SPARE` |
+| "up to 1080p at 30 fps" | `playback.REFERENCE_FPS`, `playback.limit_text()` |
+| SQLite wait | `ledger.BUSY_TIMEOUT_S` |
+| phone copy | `phonesync.USB2_RATE`, `LOCAL_SPARE`, `PHONE_FIND_TIMEOUT` |
+
+Help texts and tooltips are built from these, so they cannot drift. The
+"Photos at once" tooltip, for instance, had a fixed "300/450/600 MB per 12 MP
+photo" (the measured working sets); it now shows what the automatic count
+actually reserves, from `imgshrink.photo_memory`: the same per-pixel figures
+plus each worker's 60 MB base, so 363/471/615 MB.
+
+Two real bugs turned up on the way:
+- `Job.change_settings` rebuilt the settings from the GUI's keys only, so a
+  CLI-only setting (`retries`) was lost when the format was changed, and a
+  finished photo without a recorded target was given the *video* target.
+- HEIC's "transparency filled with white" note was written twice.
+
+Smaller fixes on the way: the photo re-check counter is
+`verify_retries` (it had the name of the video `retries` setting); "Files at
+once" offers 1 to `core.MAX_PARALLEL`; the custom quality box takes each
+encoder's own range (`core.quality_max`); `vidshrink.py new --help` groups
+the options as videos and photos; `phonesync.py pull` takes `--min-size` and
+`--photo-min-size` like the rest (it had `--min-mb` and `--photo-min-kb`).

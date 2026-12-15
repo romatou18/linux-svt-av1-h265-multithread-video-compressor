@@ -199,9 +199,7 @@ def confirm_downscale(parent, rows):
     True only on an explicit Yes; No is the default button."""
     if not rows:
         return True
-    lines = [f"• {rel}: {core.wh(a)} → {core.wh(b)}" for rel, a, b in rows[:12]]
-    if len(rows) > 12:
-        lines.append(f"… and {len(rows) - 12} more")
+    lines = ["• " + ln for ln in core.downscale_lines(rows)]
     text = (f"{len(rows)} video(s) will be DOWNSCALED to a lower resolution:\n\n"
             + "\n".join(lines)
             + "\n\nOnce an original is replaced, its lost resolution cannot be recovered. "
@@ -434,7 +432,7 @@ class BatchesPage(Page):
             where = f"{r['model'] or r['serial']}: {r['remote_root']}"
             name = text_item(where, where)
             name.setData(r["path"], Qt.ItemDataRole.UserRole)
-            size = num_item(f"{core.human(r['bytes'])} · {r['videos']} video(s)", r["bytes"])
+            size = num_item(f"{core.human(r['bytes'])} · {core.count_text(r)}", r["bytes"])
             names = ", ".join(j.data["name"] for j in users)
             st = text_item(state, state)
             if warn:
@@ -533,7 +531,7 @@ class BatchesPage(Page):
                                  "stop it first.")
             return
         msg = (f"Delete the local copy of {r['model'] or r['serial']}: {r['remote_root']}?\n\n"
-               f"{path}\n{core.human(r['bytes'])}, {r['videos']} video(s).\n\n"
+               f"{path}\n{core.human(r['bytes'])}, {core.count_text(r)}.\n\n"
                "Nothing on the phone changes.")
         if r["pending"]:
             msg += (f"\n\n{r['pending']} result(s) applied here never reached the phone. "
@@ -629,6 +627,8 @@ class BatchesPage(Page):
 # ------------------------------------------------------------------ source
 
 UNITS = {"KB": 1 << 10, "MB": 1 << 20, "GB": 1 << 30}
+BAR_SCALE = 1000           # progress bars count in thousandths (QProgressBar takes ints)
+LISTING_CACHE_S = 600      # a phone folder's file list is reused this long (Refresh: read again)
 
 
 class SizeEdit(QtWidgets.QWidget):
@@ -651,7 +651,7 @@ class SizeEdit(QtWidgets.QWidget):
         self.unit.currentIndexChanged.connect(lambda *_: self.changed.emit())
 
     def set_bytes(self, n):
-        unit = "GB" if n >= 1 << 30 else "MB" if n >= 1 << 20 or n == 0 else "KB"
+        unit = "GB" if n >= UNITS["GB"] else "MB" if n >= UNITS["MB"] or n == 0 else "KB"
         self.unit.setCurrentText(unit)
         self.val.setValue(n / UNITS[unit])
 
@@ -659,7 +659,6 @@ class SizeEdit(QtWidgets.QWidget):
         return int(self.val.value() * UNITS[self.unit.currentText()])
 
 
-USB2_RATE = 33e6   # bytes/s measured pulling from a Galaxy A34; USB 3 phones go faster
 
 
 def default_phone_base():
@@ -736,6 +735,264 @@ def with_wait_cursor(fn):
         QtWidgets.QApplication.restoreOverrideCursor()
 
 
+def _parent_dir(d):
+    return d.rsplit("/", 1)[0] if "/" in d else ""
+
+
+class _SortItem(QtWidgets.QTreeWidgetItem):
+    """Sorts on the numbers behind the shown text; "Files directly in…" rows first."""
+    KEY = Qt.ItemDataRole.UserRole + 1
+
+    def __lt__(self, other):
+        tw = self.treeWidget()
+        col = tw.sortColumn() if tw else 0
+        return self.data(col, self.KEY) < other.data(col, self.KEY)
+
+
+class SubfolderDialog(QtWidgets.QDialog):
+    """Tick which subfolders of a top folder to examine. The tree holds the
+    folders with files of the ticked types, with counts and sizes; the folder
+    list is read in the background (a phone's big SD card: ~20 s).
+
+    result_only, after OK: None (everything) or the choice as
+    vidshrink_core.norm_only stores it. A ticked folder means the folder and
+    everything below it, including subfolders added later; a part-ticked
+    folder takes only its ticked rows, "Files directly in …" being one."""
+
+    REL = Qt.ItemDataRole.UserRole       # folder, relative to the top ("" = the top)
+    OWN = Qt.ItemDataRole.UserRole + 2   # True on a "Files directly in …" row
+    STATS = Qt.ItemDataRole.UserRole + 3  # [videos, photos, bytes] of the row's own files
+
+    def __init__(self, parent, top, lister, exts, only):
+        super().__init__(parent)
+        self.setWindowTitle("Choose subfolders")
+        self.resize(760, 640)
+        self.top, self.exts = top, {e.lower() for e in exts}
+        self.only, self.result_only, self.loaded = core.norm_only(only), None, False
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addWidget(label(
+            f"Which folders of {top} to examine. Ticking a folder takes everything in it, "
+            "subfolders included, and subfolders added to it later. Only folders holding files "
+            "of the types ticked on the Source page are listed.", muted=True))
+        frow = QtWidgets.QHBoxLayout()
+        self.filter = QtWidgets.QLineEdit()
+        self.filter.setPlaceholderText("Filter folders by name…")
+        self.filter.setClearButtonEnabled(True)
+        self.filter.textChanged.connect(self.apply_filter)
+        frow.addWidget(self.filter, 1)
+        for txt, fn in (("Tick all", lambda: self.tick_all(True)),
+                        ("Untick all", lambda: self.tick_all(False)),
+                        ("Expand all", lambda: self.tree.expandAll()),
+                        ("Collapse", self.collapse)):
+            b = QtWidgets.QPushButton(txt)
+            b.clicked.connect(fn)
+            frow.addWidget(b)
+        lay.addLayout(frow)
+        self.tree = QtWidgets.QTreeWidget()
+        self.tree.setHeaderLabels(["Folder", "Videos", "Photos", "Size"])
+        self.tree.setUniformRowHeights(True)
+        self.tree.itemChanged.connect(lambda *_: self.recount.start())
+        lay.addWidget(self.tree, 1)
+        self.bar = QtWidgets.QProgressBar()
+        self.bar.setRange(0, 0)
+        lay.addWidget(self.bar)
+        self.status = label("Reading the folders…", muted=True)
+        lay.addWidget(self.status)
+        self.bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Ok
+                                             | QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        self.bb.accepted.connect(self.accept)
+        self.bb.rejected.connect(self.reject)
+        self.ok = self.bb.button(QtWidgets.QDialogButtonBox.StandardButton.Ok)
+        self.ok.setEnabled(False)
+        lay.addWidget(self.bb)
+        self.recount = QtCore.QTimer(self)
+        self.recount.setSingleShot(True)
+        self.recount.setInterval(30)          # one recount after a burst of tick changes
+        self.recount.timeout.connect(self.update_summary)
+        run_in_thread(lambda emit: lister(), self._loaded_safe)
+
+    def _loaded_safe(self, res):
+        try:
+            self.loaded_files(res)
+        except RuntimeError:                  # the dialog was closed while reading
+            pass
+
+    # ---- building
+    def loaded_files(self, res):
+        self.bar.hide()
+        if isinstance(res, Exception):
+            self.status.setText(f"Could not read the folders: {res}")
+            return
+        own = {}                              # folder -> [videos, photos, bytes]
+        for rel, (size, _) in res.items():
+            if os.path.splitext(rel)[1].lower() not in self.exts:
+                continue
+            st = own.setdefault(_parent_dir(rel) if "/" in rel else "", [0, 0, 0])
+            st[1 if rel.lower().endswith(core.IMAGE_EXTS) else 0] += 1
+            st[2] += size
+        dirs, total = {""}, {}
+        for d in own:
+            while d not in dirs:
+                dirs.add(d)
+                d = _parent_dir(d)
+        for d, st in own.items():
+            a = d
+            while True:
+                t = total.setdefault(a, [0, 0, 0])
+                for k in range(3):
+                    t[k] += st[k]
+                if a == "":
+                    break
+                a = _parent_dir(a)
+        kids = {}
+        for d in dirs:
+            if d:
+                kids.setdefault(_parent_dir(d), []).append(d)
+        self.tree.blockSignals(True)
+        flags = (Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
+                 | Qt.ItemFlag.ItemIsAutoTristate)
+        leaves = []
+
+        def row(text, st, sort0):
+            it = _SortItem([text, f"{st[0]:,}" if st[0] else "", f"{st[1]:,}" if st[1] else "",
+                            core.human(st[2]) if st[2] else ""])
+            it.setFlags(flags)
+            it.setData(0, _SortItem.KEY, sort0)
+            for k in range(3):
+                it.setData(k + 1, _SortItem.KEY, st[k])
+            for c in (1, 2, 3):
+                it.setTextAlignment(c, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            return it
+
+        def build(d, parent_item):
+            name = d.rsplit("/", 1)[-1] if d else (os.path.basename(self.top.rstrip("/"))
+                                                   or self.top)
+            it = row(name if d else f"{name} (everything)", total.get(d, [0, 0, 0]),
+                     "1" + name.lower())
+            it.setData(0, self.REL, d)
+            it.setToolTip(0, f"{self.top.rstrip('/')}/{d}" if d else self.top)
+            (parent_item.addChild if parent_item else self.tree.addTopLevelItem)(it)
+            subs = sorted(kids.get(d, []), key=str.lower)
+            if subs and d in own:             # files beside the subfolders: their own row
+                o = row(f"Files directly in {name}", own[d], "0")
+                o.setData(0, self.REL, d)
+                o.setData(0, self.OWN, True)
+                o.setData(0, self.STATS, own[d])
+                o.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+                it.addChild(o)
+                leaves.append(o)
+            if not subs:
+                it.setData(0, self.STATS, own.get(d, [0, 0, 0]))
+                leaves.append(it)
+            for s in subs:
+                build(s, it)
+            return it
+
+        root = build("", None)
+        for it in leaves:                     # parents follow their rows (tristate)
+            probe = (it.data(0, self.REL) + "/x") if it.data(0, self.REL) else "x"
+            it.setCheckState(0, Qt.CheckState.Checked if core.selected(probe, self.only)
+                             else Qt.CheckState.Unchecked)
+        self.tree.blockSignals(False)
+        root.setExpanded(True)
+        for k in range(root.childCount()):    # open down to what is chosen
+            self._expand_partial(root.child(k))
+        self.tree.setSortingEnabled(True)
+        self.tree.sortByColumn(0, Qt.SortOrder.AscendingOrder)
+        self.tree.header().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        for c in (1, 2, 3):
+            self.tree.resizeColumnToContents(c)
+        self.n_folders = len(dirs) - 1
+        self.loaded = True
+        if not kids.get(""):
+            self.status.setText("No subfolders here hold files of the ticked types.")
+        self.update_summary()
+
+    def _expand_partial(self, it):
+        if it.checkState(0) == Qt.CheckState.PartiallyChecked:
+            it.setExpanded(True)
+            for k in range(it.childCount()):
+                self._expand_partial(it.child(k))
+
+    # ---- actions
+    def tick_all(self, on):
+        if self.tree.topLevelItemCount():
+            self.tree.topLevelItem(0).setCheckState(
+                0, Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
+
+    def collapse(self):
+        self.tree.collapseAll()
+        if self.tree.topLevelItemCount():
+            self.tree.topLevelItem(0).setExpanded(True)
+
+    def apply_filter(self, text):
+        text = text.strip().lower()
+
+        def walk(it):
+            hit = bool(text) and text in it.text(0).lower() and not it.data(0, self.OWN)
+            kid = False
+            for k in range(it.childCount()):
+                kid = walk(it.child(k)) or kid
+            show = not text or hit or kid
+            it.setHidden(not show)
+            if text and kid:
+                it.setExpanded(True)
+            return show
+        for k in range(self.tree.topLevelItemCount()):
+            walk(self.tree.topLevelItem(k))
+            self.tree.topLevelItem(k).setHidden(False)
+
+    def collect(self):
+        """The choice in the tree: None = everything, [] = nothing."""
+        if not self.tree.topLevelItemCount():
+            return None
+        out = []
+
+        def walk(it):
+            st = it.checkState(0)
+            if st == Qt.CheckState.Checked:
+                out.append([it.data(0, self.REL), not it.data(0, self.OWN)])
+            elif st == Qt.CheckState.PartiallyChecked:
+                for k in range(it.childCount()):
+                    walk(it.child(k))
+        root = self.tree.topLevelItem(0)
+        if root.checkState(0) == Qt.CheckState.Checked:
+            return None
+        walk(root)
+        return core.norm_only(out) or []
+
+    def update_summary(self):
+        if not self.loaded:
+            return
+        v = p = b = folders = 0
+
+        def walk(it):
+            nonlocal v, p, b, folders
+            if it.checkState(0) == Qt.CheckState.Unchecked:
+                return
+            st = it.data(0, self.STATS)
+            if st and it.checkState(0) == Qt.CheckState.Checked:
+                v, p, b = v + st[0], p + st[1], b + st[2]
+                folders += not it.data(0, self.OWN)
+            for k in range(it.childCount()):
+                walk(it.child(k))
+        walk(self.tree.topLevelItem(0))
+        choice = self.collect()
+        what = core.count_text({"videos": v, "photos": p})
+        if choice is None:
+            head = f"Everything: {self.n_folders} subfolder(s)"
+        elif not choice:
+            head = "Nothing ticked"
+        else:
+            head = f"{len(choice)} choice(s): {core.only_text(choice)}"
+        self.status.setText(f"{head} · {what}, {core.human(b)}")
+        self.ok.setEnabled(choice != [])
+
+    def accept(self):
+        self.result_only = self.collect()
+        super().accept()
+
+
 class PhonePanel(QtWidgets.QWidget):
     """Source page, phone mode: which phone, which folder on it, where the local
     copy goes. The copy itself happens on the Analyse page."""
@@ -797,6 +1054,8 @@ class PhonePanel(QtWidgets.QWidget):
 
     def refresh(self):
         self.set_note("Looking for phones…")
+        if hasattr(self.page, "_listings"):
+            self.page._listings.clear()       # read the folders afresh too
 
         def done(res):
             self.listed = True
@@ -874,13 +1133,16 @@ class PhonePanel(QtWidgets.QWidget):
     def folder_changed(self, *_):
         m = self.mirror()
         self.mirror_note.setText(f"Copied to {m}" if m else "")
+        if hasattr(self.page, "subs_note"):
+            self.page.subfolders_changed()
         self.schedule_count()
         if self.page.win.page() is not None:
             self.page.win.update_nav()
 
     def schedule_count(self):
         if self.isVisible() or self.page.phone_mode():
-            self.info.setText("Counting videos…" if self.phone() and self.remote() else "")
+            self.info.setText("Counting files (a big SD card takes up to a minute)…"
+                              if self.phone() and self.remote() else "")
             self.timer.start()
 
     def count_videos(self):
@@ -890,14 +1152,21 @@ class PhonePanel(QtWidgets.QWidget):
             return
         self.gen += 1
         gen, recursive, mirror = self.gen, self.page.recursive.isChecked(), self.mirror()
-        want = {e.lower() for e in self.page.exts()} if hasattr(self.page, "ext_boxes") else None
+        built = hasattr(self.page, "photo_min")     # the page is still being built
+        exts = self.page.exts() if built else None
+        floors = (self.page.min_size.bytes(), self.page.photo_min.bytes()) if built else (0, 0)
+        only = self.page.chosen_only() if hasattr(self.page, "subs_note") else None
+        key = self.page.source_key() if hasattr(self.page, "subs_note") else ""
 
         def work(emit):
             if not phone.is_dir(root):
                 return None
-            found = phone.list_media(root, recursive)
-            if want is not None:                 # the file types ticked below
-                found = {r: v for r, v in found.items() if os.path.splitext(r)[1].lower() in want}
+            if recursive and key:             # shared with the subfolder chooser
+                found = self.page.listing(key, lambda: phone.list_media(root, True))
+            else:
+                found = phone.list_media(root, recursive)
+            # What Analyse would copy: the same rule as the copy itself.
+            found = ps.wanted(found, exts, floors[0], floors[1], only)
             man = ps.load_manifest(mirror) if os.path.isdir(mirror) else None
             have = man["files"] if man and man["remote_root"] == root else {}
             new, sent = [], 0
@@ -919,17 +1188,17 @@ class PhonePanel(QtWidgets.QWidget):
                 self.info.setText("This folder does not exist on the phone.")
             else:
                 n, total, n_new, new, sent, photos = res
-                txt = (f"{n - photos} video(s) and {photos} photo(s), {core.human(total)}"
-                       if photos else f"{n} video(s), {core.human(total)}")
+                txt = (core.count_text({"videos": n - photos, "photos": photos})
+                       + f", {core.human(total)}")
                 if sent:
                     txt += f" · {sent} already done by an earlier batch (not copied again)"
                 if n - n_new - sent > 0:
                     txt += f" · {n - n_new - sent} already copied"
                 if n_new:
-                    mins = new / USB2_RATE / 60
+                    mins = new / ps.USB2_RATE / 60
                     txt += (f" · {n_new} to copy ({core.human(new)}, about "
                             f"{max(1, round(mins))} min over USB 2)")
-                self.info.setText(txt + ".  The size limit and file types below also apply.")
+                self.info.setText(txt + ". (Of the file types and sizes chosen below.)")
         run_in_thread(work, done)
 
     def browse(self):
@@ -978,29 +1247,46 @@ class SourcePage(Page):
         row.addWidget(self.path, 1)
         row.addWidget(b)
         lay.addWidget(self.local_box)
+        # Which subfolders: None = all of them, else the choice (core.norm_only),
+        # for the top folder only_key names; another top folder means all again.
+        try:
+            saved = json.loads(st.value("subfolders", "", str) or "{}")
+        except ValueError:
+            saved = {}
+        self.only, self.only_key = core.norm_only(saved.get("only")), saved.get("key", "")
+        self._listings = {}                   # key -> (time, {rel: (size, mtime)})
+        self._listing_locks, self._locks_lock = {}, threading.Lock()
         self.phone_box = PhonePanel(self)
         lay.addWidget(self.phone_box)
+        srow = QtWidgets.QHBoxLayout()
         self.recursive = QtWidgets.QCheckBox("Include subfolders")
         self.recursive.setChecked(st.value("recursive", True, bool))
-        self.recursive.toggled.connect(lambda *_: self.phone_box.schedule_count())
-        lay.addWidget(self.recursive)
+        self.recursive.toggled.connect(self.subfolders_changed)
+        srow.addWidget(self.recursive)
+        self.b_subs = QtWidgets.QPushButton("Choose subfolders…")
+        self.b_subs.setToolTip("Tick the subfolders to examine, with the number of videos and "
+                               "photos in each.")
+        self.b_subs.clicked.connect(self.choose_subfolders)
+        srow.addWidget(self.b_subs)
+        self.subs_note = label("", muted=True)
+        srow.addWidget(self.subs_note, 1)
+        lay.addLayout(srow)
+        self.path.textChanged.connect(self.subfolders_changed)
         (self.m_phone if st.value("source_mode", "local", str) == "phone"
          else self.m_local).setChecked(True)
         self.m_phone.toggled.connect(self.mode_changed)
         self.local_box.setVisible(not self.phone_mode())     # adb is asked on enter()
         self.phone_box.setVisible(self.phone_mode())
+        self.subfolders_changed()
 
         box = QtWidgets.QGroupBox("Which files to examine")
         bl = QtWidgets.QVBoxLayout(box)
         bl.addWidget(label("Video types", bold=True))
         grid = QtWidgets.QGridLayout()
-        saved = st.value("exts", None)
-        saved = set(saved) if isinstance(saved, list) and saved else set(core.VIDEO_EXTS)
+        saved = set(saved_types(st, "video_types", "exts", core.VIDEO_EXTS))
         # Photos have their own setting: a list saved before photos existed
         # holds none, and must not untick them.
-        saved_photos = st.value("photo_exts", None)
-        saved_photos = (set(saved_photos) if isinstance(saved_photos, list)
-                        else set(core.IMAGE_EXTS))
+        saved_photos = set(saved_types(st, "photo_types", "photo_exts", core.IMAGE_EXTS))
         self.ext_boxes = {}
         for k, e in enumerate(sorted(core.VIDEO_EXTS)):
             cb = QtWidgets.QCheckBox(e)
@@ -1034,23 +1320,24 @@ class SourcePage(Page):
         brow.addStretch(1)
         bl.addLayout(brow)
         srow = QtWidgets.QHBoxLayout()
-        srow.addWidget(QtWidgets.QLabel("Skip videos smaller than"))
-        self.min_size = SizeEdit(st.value("examine_min", 1 << 20, int))
+        self.video_min_label = QtWidgets.QLabel("Skip videos smaller than")
+        srow.addWidget(self.video_min_label)
+        self.min_size = SizeEdit(st.value("examine_min", core.VIDEO_EXAMINE_MIN, int))
         srow.addWidget(self.min_size)
         srow.addSpacing(16)
         self.photo_min_label = QtWidgets.QLabel("photos smaller than")
         srow.addWidget(self.photo_min_label)
-        self.photo_min = SizeEdit(st.value("photo_examine_min", 0, int))
+        self.photo_min = SizeEdit(st.value("photo_examine_min", core.PHOTO_EXAMINE_MIN, int))
         self.photo_min.setToolTip(
             "Web downloads and screenshots are often under 200 KB: 0 examines them all. "
             "Raise it to leave icons and thumbnails out.")
         srow.addWidget(self.photo_min)
-        any_photo = bool(saved_photos & set(core.IMAGE_EXTS))
-        self.photo_min.setEnabled(any_photo)
-        self.photo_min_label.setEnabled(any_photo)
+        for edit in (self.min_size, self.photo_min):    # the phone count follows them
+            edit.changed.connect(lambda: self.phone_box.schedule_count())
         srow.addWidget(label("(0 = every size)", muted=True, wrap=False))
         srow.addStretch(1)
         bl.addLayout(srow)
+        self._floors_enabled()
         lay.addWidget(box)
         lay.addSpacing(8)
         lay.addWidget(label(
@@ -1069,11 +1356,18 @@ class SourcePage(Page):
     def exts(self):
         return [e for e, cb in self.ext_boxes.items() if cb.isChecked()]
 
-    def _types_changed(self, *_):
+    def _floors_enabled(self):
+        """Each size floor only while its own kind of file is ticked."""
         photos = any(e in core.IMAGE_EXTS for e in self.exts())
+        videos = any(e not in core.IMAGE_EXTS for e in self.exts())
+        for wd in (self.photo_min, self.photo_min_label):
+            wd.setEnabled(photos)
+        for wd in (self.min_size, self.video_min_label):
+            wd.setEnabled(videos)
+
+    def _types_changed(self, *_):
         if hasattr(self, "photo_min"):
-            self.photo_min.setEnabled(photos)
-            self.photo_min_label.setEnabled(photos)
+            self._floors_enabled()
         if hasattr(self, "phone_box"):
             self.phone_box.schedule_count()
         self.win.update_nav()
@@ -1081,7 +1375,75 @@ class SourcePage(Page):
     def phone_mode(self):
         return self.m_phone.isChecked()
 
+    # ---- subfolders
+    def source_key(self):
+        """The top folder the subfolder choice belongs to ("" = none yet)."""
+        if self.phone_mode():
+            ph, root = self.phone_box.phone(), self.phone_box.remote()
+            return f"phone:{ph.serial}:{root}" if ph and root else ""
+        t = self.path.text().strip()
+        return "local:" + os.path.abspath(os.path.expanduser(t)) if t else ""
+
+    def chosen_only(self):
+        """The subfolder choice for the folder shown now, None = everything."""
+        if not self.recursive.isChecked() or not self.only:
+            return None
+        return self.only if self.only_key == self.source_key() else None
+
+    def subfolders_changed(self, *_):
+        if not hasattr(self, "subs_note"):      # still building the page
+            return
+        rec = self.recursive.isChecked()
+        key = self.source_key()
+        local_ok = self.phone_mode() or os.path.isdir(os.path.expanduser(self.path.text().strip()))
+        self.b_subs.setEnabled(rec and bool(key) and local_ok)
+        only = self.chosen_only()
+        self.subs_note.setText("" if not rec else
+                               "all of them" if not only else
+                               f"only {core.only_text(only)}")
+        if hasattr(self, "phone_box"):
+            self.phone_box.schedule_count()
+
+    def listing(self, key, fn):
+        """fn() through a LISTING_CACHE_S cache (phones: a big SD card takes ~20 s to
+        list; Refresh clears it). Runs on worker threads: a second caller for the
+        same folder waits for the first and takes its result."""
+        with self._locks_lock:
+            lock = self._listing_locks.setdefault(key, threading.Lock())
+        with lock:
+            hit = self._listings.get(key)
+            if hit and time.time() - hit[0] < LISTING_CACHE_S:
+                return hit[1]
+            res = fn()
+            self._listings[key] = (time.time(), res)
+            return res
+
+    def choose_subfolders(self):
+        key = self.source_key()
+        if not key:
+            return
+        if self.phone_mode():
+            phone, top = self.phone_box.phone(), self.phone_box.remote()
+
+            def read():
+                if not phone.is_dir(top):
+                    raise ps.PhoneError(f"no such folder on the phone: {top}")
+                return phone.list_media(top, True)
+        else:
+            top = os.path.abspath(os.path.expanduser(self.path.text().strip()))
+
+            def read():
+                return core.list_media_files(top)
+        dlg = SubfolderDialog(self, top, (lambda: self.listing(key, read)) if self.phone_mode()
+                              else read, self.exts(), self.chosen_only())
+        if dlg.exec():
+            self.only, self.only_key = dlg.result_only, key
+            self.win.settings.setValue("subfolders", json.dumps({"key": key, "only": self.only}))
+            self.subfolders_changed()
+        dlg.deleteLater()
+
     def mode_changed(self, *_):
+        self.subfolders_changed()
         self.local_box.setVisible(not self.phone_mode())
         self.phone_box.setVisible(self.phone_mode())
         if self.phone_mode() and not self.phone_box.listed:
@@ -1109,8 +1471,8 @@ class SourcePage(Page):
         st = self.win.settings
         st.setValue("source_mode", "phone" if self.phone_mode() else "local")
         st.setValue("recursive", self.recursive.isChecked())
-        st.setValue("exts", [e for e in self.exts() if e not in core.IMAGE_EXTS])
-        st.setValue("photo_exts", [e for e in self.exts() if e in core.IMAGE_EXTS])
+        st.setValue("video_types", json.dumps([e for e in self.exts() if e not in core.IMAGE_EXTS]))
+        st.setValue("photo_types", json.dumps([e for e in self.exts() if e in core.IMAGE_EXTS]))
         st.setValue("examine_min", self.min_size.bytes())
         st.setValue("photo_examine_min", self.photo_min.bytes())
         if self.phone_mode():
@@ -1124,8 +1486,30 @@ class SourcePage(Page):
             self.win.source = os.path.abspath(self.path.text())
         self.win.criteria = {"recursive": self.recursive.isChecked(), "exts": self.exts(),
                              "min_size": self.min_size.bytes(),
-                             "photo_min_size": self.photo_min.bytes()}
+                             "photo_min_size": self.photo_min.bytes(),
+                             "only": self.chosen_only()}
+        st.setValue("subfolders", json.dumps({"key": self.only_key, "only": self.only}))
         self.win.go(self.win.p_analyse)
+
+
+def saved_types(st, key, old_key, default):
+    """File types ticked last time. Saved as JSON: QSettings turns an empty list
+    into @Invalid() (read back as "never saved": "Photos only" came back with
+    every video type ticked) and a one-item list into a plain string."""
+    raw = st.value(key, None)
+    if isinstance(raw, str) and raw:
+        try:
+            got = json.loads(raw)
+            if isinstance(got, list):
+                return [e for e in got if isinstance(e, str)]
+        except ValueError:
+            pass
+    old = st.value(old_key, None)              # before 2026-12-15
+    if isinstance(old, str) and old:
+        return [old]
+    if isinstance(old, list) and old:
+        return old
+    return list(default)
 
 
 CAMERA_EXTS = (".mp4", ".mov", ".avi", ".mts", ".m2ts", ".3gp", ".3g2", ".mpg", ".mpeg",
@@ -1207,12 +1591,13 @@ class AnalysePage(Page):
                 pulled = ps.pull(ps.Phone(ph["serial"], ph["model"]), ph["remote_root"], root,
                                  exts=c["exts"], min_size=c["min_size"], recursive=c["recursive"],
                                  cancel=cancel, on_event=lambda e: emit(("phone", e)),
-                                 base=ph.get("base"))
+                                 base=ph.get("base"), only=c.get("only"),
+                                 photo_min_size=c.get("photo_min_size"))
                 if pulled["cancelled"]:
                     return None, None, pulled
             found = core.scan(root, recursive=c["recursive"], cancel=cancel, exts=c["exts"],
                               min_size=c["min_size"], report=rep,
-                              photo_min_size=c.get("photo_min_size"),
+                              photo_min_size=c.get("photo_min_size"), only=c.get("only"),
                               progress=lambda d, t, rel: emit((d, t, rel)))
             return found, rep, pulled
         run_in_thread(work, lambda res: self.done(res, gen),
@@ -1226,11 +1611,10 @@ class AnalysePage(Page):
                 mb = 1 << 20                     # QProgressBar is int32: count in MB
                 self.bar.setRange(0, max(1, e["total"] // mb))
                 self.bar.setValue(e["done"] // mb)
-                eta = int(e["eta"])
                 self.status.setText(
                     f"Copying from the phone {e['n']} of {e['of']}: {e['rel']}\n"
                     f"{core.human(e['done'])} of {core.human(e['total'])} · "
-                    f"{core.human(e['rate'])}/s · {eta // 60}:{eta % 60:02d} left")
+                    f"{core.human(e['rate'])}/s · {core.hms(e['eta'])} left")
             return
         d, t, rel = ev
         self.bar.setRange(0, t)
@@ -1276,10 +1660,7 @@ class AnalysePage(Page):
             return
         self.win.infos, self.win.scan_report = found, rep
         self.status.setText(("Cancelled — showing what was examined so far. " if rep["cancelled"]
-                             else "Done. ") + (
-            f"{len(found) - n_ph} video(s) and {n_ph} photo(s) found." if
-            (n_ph := sum(1 for i in found if core.is_photo(i))) else
-            f"{len(found)} video(s) found."))
+                             else "Done. ") + core.count_text(core.contents(found)) + " found.")
         self.account.setText("\n".join((self.pull_summary(pulled) if pulled else [])
                                        + core.scan_summary(rep, len(found), found)))
         for codec, (n, b) in core.summarize(found).items():
@@ -1341,12 +1722,13 @@ class SelectPage(Page):
         outer = QtWidgets.QHBoxLayout(self)
         side = QtWidgets.QVBoxLayout()
         side.addWidget(label("List files that are…", bold=True))
-        side.addWidget(QtWidgets.QLabel("Videos at least"))
-        self.min_size = SizeEdit(win.settings.value("list_min", 20 << 20, int))
+        self.video_min_label = QtWidgets.QLabel("Videos at least")
+        side.addWidget(self.video_min_label)
+        self.min_size = SizeEdit(win.settings.value("list_min", core.VIDEO_SELECT_MIN, int))
         side.addWidget(self.min_size)
         self.photo_min_label = QtWidgets.QLabel("Photos at least")
         side.addWidget(self.photo_min_label)
-        self.photo_min = SizeEdit(win.settings.value("list_photo_min", 0, int))
+        self.photo_min = SizeEdit(win.settings.value("list_photo_min", core.PHOTO_SELECT_MIN, int))
         self.photo_min.setToolTip("Photos are small next to videos: their own minimum. "
                                   "0 lists them all.")
         side.addWidget(self.photo_min)
@@ -1414,7 +1796,7 @@ class SelectPage(Page):
 
     def listed(self, i):
         name = self.search.text().strip().lower()
-        floor = self.photo_min.bytes() if core.is_photo(i) else self.min_size.bytes()
+        floor = core.size_floor(i, self.min_size.bytes(), self.photo_min.bytes())
         return (i["size"] >= floor and i["vcodec"] in self._codecs
                 and _ext(i) in self._exts and (not name or name in i["rel"].lower())
                 and (not i.get("handled") or self.show_handled.isChecked()))
@@ -1462,9 +1844,11 @@ class SelectPage(Page):
         self.fill_list(self.exts, dict(sorted(exts.items(), key=lambda kv: -kv[1][1])),
                        lambda e: True)
         self.search.clear()
-        has_photos = any(core.is_photo(i) for i in infos)
-        self.photo_min.setVisible(has_photos)
-        self.photo_min_label.setVisible(has_photos)
+        c = core.contents(infos)
+        for wd in (self.photo_min, self.photo_min_label):
+            wd.setVisible(bool(c["photos"]))
+        for wd in (self.min_size, self.video_min_label):
+            wd.setVisible(bool(c["videos"]) or not c["photos"])
         n = sum(1 for i in infos if i.get("handled"))
         self.show_handled.setChecked(False)
         self.show_handled.setText(f"Show {n} file(s) already handled" if n
@@ -1563,13 +1947,13 @@ class SelectPage(Page):
         exts = sorted(self._exts & {_ext(i) for i in infos})
         all_codecs = len(codecs) == len({i["vcodec"] for i in infos})
         all_exts = len(exts) == len({_ext(i) for i in infos})
-        has_photos = any(core.is_photo(i) for i in infos)
-        size = (f"at least {core.human(self.min_size.bytes())}" if self.min_size.bytes()
-                else "any size")
-        if has_photos:
-            size = (f"videos {size}, photos "
-                    + (f"at least {core.human(self.photo_min.bytes())}"
-                       if self.photo_min.bytes() else "any size"))
+        c = core.contents(infos)
+        vsize = (f"at least {core.human(self.min_size.bytes())}" if self.min_size.bytes()
+                 else "any size")
+        psize = (f"at least {core.human(self.photo_min.bytes())}" if self.photo_min.bytes()
+                 else "any size")
+        size = (f"videos {vsize}, photos {psize}" if c["videos"] and c["photos"]
+                else f"photos {psize}" if c["photos"] else vsize)
         parts = [size,
                  "any codec" if all_codecs else "codec " + (", ".join(codecs) or "(none)"),
                  "any file type" if all_exts else "type " + (" ".join(exts) or "(none)")]
@@ -1578,13 +1962,10 @@ class SelectPage(Page):
         hidden = sum(1 for i in infos if i.get("handled")) if not self.show_handled.isChecked() else 0
         if hidden:
             parts.append(f"{hidden} already handled hidden")
-        n_ph = sum(1 for i in ch if core.is_photo(i))
-        what = (f"{len(ch) - n_ph} video(s) and {n_ph} photo(s)" if n_ph else f"{len(ch)}")
         kept = sum(1 for i in listed if i.get("keep_reason") and i["rel"] in self.unticked)
         self.criteria.setText(
             f"Listing {len(listed)} of {len(infos)} analysed files: {' · '.join(parts)}.\n"
-            f"In the batch: {what} ticked · {core.human(sum(i['size'] for i in ch))} · "
-            f"{core.hms(sum(i['duration'] for i in ch))} of video"
+            f"In the batch: {core.contents_text(ch).replace(' · ', ' ticked · ', 1)}"
             + (f"  ({len(listed) - len(ch)} listed but unticked"
                + (f", {kept} photo(s) that must stay as they are" if kept else "") + ")"
                if len(listed) > len(ch) else ""))
@@ -1621,7 +2002,7 @@ class FormatPage(Page):
         for k, (key, t) in enumerate(core.TARGETS.items()):
             rb = QtWidgets.QRadioButton(t["label"])
             rb.setProperty("key", key)
-            if key == "hevc":
+            if key == core.DEFAULT_SETTINGS["target"]:
                 rb.setChecked(True)
             self.targets.addButton(rb, k)
             bl.addWidget(rb)
@@ -1642,9 +2023,9 @@ class FormatPage(Page):
         for txt, key in (("High (bigger files)", "high"), ("Balanced", "balanced"),
                          ("Small (more compression)", "small"), ("Custom…", "custom")):
             self.quality.addItem(txt, key)
-        self.quality.setCurrentIndex(1)
+        self._select(self.quality, core.DEFAULT_SETTINGS["quality"])
         self.qvalue = QtWidgets.QSpinBox()
-        self.qvalue.setRange(0, 255)
+        self.qvalue.setRange(0, 255)           # per encoder: refresh_q (core.quality_max)
         qrow.addWidget(self.quality, 1)
         qrow.addWidget(self.qvalue)
         form.addRow("Quality", qrow)
@@ -1652,7 +2033,7 @@ class FormatPage(Page):
         for txt, key in (("Fast", "fast"), ("Balanced", "balanced"),
                          ("Thorough (slower, a little smaller)", "thorough")):
             self.speed.addItem(txt, key)
-        self.speed.setCurrentIndex(1)
+        self._select(self.speed, core.DEFAULT_SETTINGS["speed"])
         form.addRow("Speed", self.speed)
         self.maxh = QtWidgets.QComboBox()
         for txt, v in self.MAX_H:
@@ -1662,23 +2043,23 @@ class FormatPage(Page):
                              "confirm, with the list of files, before anything is downscaled.")
         form.addRow("Resolution", self.maxh)
         self.audio = QtWidgets.QSpinBox()
-        self.audio.setRange(32, 512)
-        self.audio.setValue(160)
+        self.audio.setRange(*core.SETTING_RANGES["audio_kbps"])
+        self.audio.setValue(core.DEFAULT_SETTINGS["audio_kbps"])
         self.audio.setSuffix(" kb/s")
         form.addRow("Audio (max, stereo)", self.audio)
         self.minsave = QtWidgets.QSpinBox()
-        self.minsave.setRange(0, 90)
-        self.minsave.setValue(20)
+        self.minsave.setRange(*core.SETTING_RANGES["min_saving"])
+        self.minsave.setValue(core.DEFAULT_SETTINGS["min_saving"])
         self.minsave.setSuffix(" %")
         self.minsave.setToolTip(
             "If a file shrinks less than this, it is re-encoded with stronger compression "
-            "(at most twice). The stronger encode is kept only if its quality stays at the "
+            f"(at most {core.DEFAULT_SETTINGS['retries']} times). The stronger encode is kept only if its quality stays at the "
             "VMAF on the right or more; otherwise the first, sharper one stays, even though "
             "it saves less.\n\n"
             "Needs the quality check (VMAF) on “Every file” or “Only when retrying”: with it "
             "off, nothing could check the picture, so files are never re-encoded.")
         self.vfloor = QtWidgets.QSpinBox()
-        self.vfloor.setRange(50, 100)
+        self.vfloor.setRange(*core.SETTING_RANGES["retry_vmaf_floor"])
         self.vfloor.setValue(core.DEFAULT_SETTINGS["retry_vmaf_floor"])
         self.vfloor.setPrefix("VMAF ≥ ")
         self.vfloor.setToolTip(
@@ -1688,7 +2069,7 @@ class FormatPage(Page):
             "one would have saved and scored.\n\n"
             "Lower it (85, say) for noisy footage such as camcorder AVCHD or low light: VMAF "
             "counts the noise an encoder smooths away as damage, so those clips can score "
-            "under 90 at any setting, and every retry would be turned down.")
+            f"under {core.DEFAULT_SETTINGS['retry_vmaf_floor']} at any setting, and every retry would be turned down.")
         self.retry_row = QtWidgets.QWidget()
         rr = QtWidgets.QHBoxLayout(self.retry_row)
         rr.setContentsMargins(0, 0, 0, 0)
@@ -1709,8 +2090,8 @@ class FormatPage(Page):
             lambda *_: self.retry_row.setEnabled(self.vmaf.currentData() != "off"))
         form.addRow("Quality check (VMAF)", self.vmaf)
         self.parallel = QtWidgets.QComboBox()
-        for txt, v in (("Automatic", 0), ("1 (one file at a time)", 1), ("2", 2)):
-            self.parallel.addItem(txt, v)
+        for v in range(core.MAX_PARALLEL + 1):
+            self.parallel.addItem({0: "Automatic", 1: "1 (one file at a time)"}.get(v, str(v)), v)
         self.parallel.setToolTip(
             "Files encoded side by side. Below 1080p one software encode cannot keep every "
             "CPU core busy; two at once finish the batch 1.2-1.6x sooner. Automatic: "
@@ -1723,11 +2104,14 @@ class FormatPage(Page):
         self.threads.setSuffix(f" of {n_cpu}")
         self.threads.setValue(min(n_cpu, win.settings.value("cpu_threads", 0, int)))
         self.threads.setToolTip(
-            "Logical CPUs the encoding may use in total, shared by the files encoded at once "
-            "(encoder, decoding and the VMAF measurement), at low priority. Automatic leaves "
-            "two free so the computer stays responsive. Fewer also means less memory: "
-            "encoders allocate buffers per thread.")
-        form.addRow("CPU threads", self.threads)
+            "Logical CPUs videos and photos may use in total, shared by the files processed "
+            "at once (encoders, decoding, quality checks), at low priority. Automatic leaves "
+            f"{core.cpulimit.SPARE} free so the computer stays responsive. Fewer also means "
+            "less memory: encoders allocate buffers per thread.")
+        # Videos and photos both use it: in its own box, shown whatever the batch holds
+        # (it used to sit among the video settings, hidden for a photos-only batch).
+        cpu_box = QtWidgets.QGroupBox("This computer")
+        QtWidgets.QFormLayout(cpu_box).addRow("CPU threads", self.threads)
         self.playcheck = QtWidgets.QCheckBox("Hold back videos the phone's Gallery could not play")
         self.playcheck.setChecked(win.settings.value("check_playback", True, bool))
         self.playcheck.setToolTip(
@@ -1735,10 +2119,12 @@ class FormatPage(Page):
             "encoded until you choose, file by file: keep the original, downscale to fit, or "
             "H.265. Such a file plays in Google Photos and Samsung's video player, but Samsung "
             "Gallery and Android's own player show a black screen. Phone batches use that "
-            "phone's own limits; others use Android's software AV1 decoder's (up to 1080p at "
-            "30 fps), what every phone without AV1 hardware has.")
+            "phone's own limits; others use Android's software AV1 decoder's ("
+            + playback.limit_text(playback.GENERIC["decoders"]["av1"])
+            + "), what every phone without AV1 hardware has.")
         form.addRow("", self.playcheck)
         right.addWidget(form_box)
+        right.addWidget(cpu_box)
         self.form_box = form_box
         self.name = QtWidgets.QLineEdit()
         self.name.setPlaceholderText("Batch name (optional)")
@@ -1797,6 +2183,7 @@ class FormatPage(Page):
             cb.currentIndexChanged.connect(lambda *_: self.refresh_photos())
             form.addRow(title, cb)
             self.photo_combo[kind] = cb
+        self.photo_form = form
         qrow = QtWidgets.QHBoxLayout()
         self.photo_tier = QtWidgets.QComboBox()
         for txt, key in self.PHOTO_TIERS:
@@ -1804,22 +2191,24 @@ class FormatPage(Page):
         im = core.imgshrink
         self.photo_tier.setToolTip(
             "Lossy formats only. Each photo is compressed as far as it can go while still "
-            "passing the ticked checks below, at this tier's floors (measured on 16 "
+            f"passing the ticked checks below, at this tier's floors (measured on {im.TILES} "
             "full-resolution tiles of the photo; texture on the whole photo at the end):\n"
             + "\n".join(
-                f"  {t.title()}: brightness SSIM {im.TIERS[t]} ({im.LUMA_UNDER_TEXTURE[t]} with "
+                f"  {t.title()}: brightness SSIM {im.TIERS[t]:.3f} ({im.LUMA_UNDER_TEXTURE[t]:.3f} with "
                 f"Texture ticked), texture kept "
                 f"{im.FLOORS[t]['texture']:.0%} (worst areas {im.FLOORS[t]['texture_low']:.0%}), "
                 f"colour ΔE ≤ {im.FLOORS[t]['de99']:g}, ssimulacra2 {im.FLOORS[t]['s2']:g}"
                 for t in ("high", "balanced", "small"))
-            + "\nBrightness alone: High is about a JPEG q95, Balanced q90, Small q80. "
+            + "\nBrightness alone: " + ", ".join(f"{t.title()} is about a JPEG q{q}" for t, q
+                                                 in sorted(im.TIER_JPEG_Q.items(), key=lambda kv: -kv[1]))
+            + ". "
             "So a detailed photo keeps more bytes than a plain one, and an already squeezed "
             "web download is not squeezed further when that would show.\n"
             "Custom: one encoder quality number for every photo, no search (the scores are "
             "still measured and shown).")
         self.photo_q = QtWidgets.QSpinBox()
-        self.photo_q.setRange(1, 100)
-        self.photo_q.setValue(80)
+        self.photo_q.setRange(*core.SETTING_RANGES["photo_q"])
+        self.photo_q.setValue(core.DEFAULT_SETTINGS["photo_q"])
         self.photo_q.setToolTip("The encoder's quality (higher = better), used as it is")
         self.photo_tier.currentIndexChanged.connect(lambda *_: self.refresh_photos())
         qrow.addWidget(self.photo_tier, 1)
@@ -1851,7 +2240,7 @@ class FormatPage(Page):
             "little time per photo (ssimulacra2 the most) and can make files bigger.")
         form.addRow("Checks (lossy)", self.photo_checks_row)
         self.photo_save = QtWidgets.QSpinBox()
-        self.photo_save.setRange(0, 90)
+        self.photo_save.setRange(*core.SETTING_RANGES["photo_min_saving"])
         self.photo_save.setValue(int(core.imgshrink.MIN_SAVING))
         self.photo_save.setSuffix(" %")
         self.photo_save.setToolTip(
@@ -1860,12 +2249,14 @@ class FormatPage(Page):
             f"results need {core.imgshrink.LOSSLESS_MIN_SAVING:g}%.")
         form.addRow("Keep only if smaller by", self.photo_save)
         self.photo_par = QtWidgets.QSpinBox()
-        self.photo_par.setRange(0, 64)
+        self.photo_par.setRange(*core.SETTING_RANGES["photo_parallel"])
         self.photo_par.setSpecialValueText("Automatic")
         self.photo_par.setToolTip(
             "Photos processed side by side. Automatic: one per CPU thread allowed (CPU threads, "
-            "on the right), fewer if the free memory is short (12 MP photos: about 300 MB "
-            "each for WebP, 450 MB for HEIC, 600 MB for JPEG XL). "
+            "on the right), fewer if the free memory is short (it counts, for "
+            f"{im.TYPICAL_MEGAPIXELS:g} MP photos, about "
+            + ", ".join(f"{im.photo_memory(im.TYPICAL_MEGAPIXELS, [t]) / 1e6:.0f} MB each for "
+                        f"{im.FORMATS[t]['label']}" for t in im.BYTES_PER_PIXEL) + "). "
             "Measured: 48 photos took 2.3x less time 14 at once than 4 at once.")
         form.addRow("Photos at once", self.photo_par)
         form.addRow(label("Every result is checked before it can replace anything: lossless ones "
@@ -1884,7 +2275,7 @@ class FormatPage(Page):
                 "photo_min_saving": self.photo_save.value(),
                 "photo_parallel": self.photo_par.value(),
                 "photo_check": "+".join(n for n, b in self.photo_checks.items()
-                                        if b.isChecked()) or "luma"}
+                                        if b.isChecked()) or core.imgshrink.checks_text(core.imgshrink.LEGACY_CHECKS)}
 
     def _check_toggled(self, name, on):
         # At least one check stays ticked: a lossy search needs something to aim at.
@@ -1904,11 +2295,11 @@ class FormatPage(Page):
                 k = next((j for j in range(cb.count()) if cb.model().item(j).isEnabled()), 0)
             cb.setCurrentIndex(k)
         self._select(self.photo_tier, st.get("photo_quality") or "balanced")
-        self.photo_q.setValue(int(st.get("photo_q") or 80))
+        self.photo_q.setValue(int(st.get("photo_q") or core.DEFAULT_SETTINGS["photo_q"]))
         self.photo_save.setValue(int(round(float(st.get("photo_min_saving",
                                                         core.imgshrink.MIN_SAVING)))))
         self.photo_par.setValue(int(st.get("photo_parallel") or 0))
-        want = core.imgshrink.parse_checks(st.get("photo_check") or "luma")
+        want = core.imgshrink.parse_checks(st.get("photo_check") or core.imgshrink.LEGACY_CHECKS)
         for name, b in self.photo_checks.items():
             b.blockSignals(True)
             b.setChecked(name in want and self.photo_checks_ok[name])
@@ -1925,12 +2316,17 @@ class FormatPage(Page):
         self.photo_q.setEnabled(self.photo_tier.currentData() == "custom")
         infos = [i for _, i in self.todo_infos()]
         photos = [i for i in infos if core.is_photo(i)]
-        videos = len(infos) - len(photos)
-        self.photo_box.setVisible(bool(photos))
-        self.video_box.setVisible(bool(videos) or not photos)
-        self.form_box.setVisible(bool(videos) or not photos)
-        lossy = any(not self.photo_combo[k].currentData().endswith(("-lossless", "keep"))
-                    for k in ("jpeg", "png"))
+        c = core.contents(infos)
+        self.photo_box.setVisible(bool(c["photos"]))
+        self.video_box.setVisible(bool(c["videos"]) or not c["photos"])
+        self.form_box.setVisible(bool(c["videos"]) or not c["photos"])
+        # Only the photo types this batch holds: no "PNG images become" without PNGs.
+        kinds = [k for k in ("jpeg", "png") if c[k]] or ["jpeg", "png"]
+        for k, cb in self.photo_combo.items():
+            for wd in (cb, self.photo_form.labelForField(cb)):
+                if wd is not None:
+                    wd.setVisible(k in kinds)
+        lossy = any(core.is_lossy(self.photo_combo[k].currentData()) for k in kinds)
         self.photo_tier.setEnabled(lossy)
         self.photo_q.setEnabled(lossy and self.photo_tier.currentData() == "custom")
         self.photo_checks_row.setEnabled(lossy)
@@ -1986,10 +2382,10 @@ class FormatPage(Page):
             for b in self.targets.buttons():
                 if b.property("key") == st["target"]:
                     b.setChecked(True)
-            self._select(self.quality, st.get("quality") or "balanced")
+            self._select(self.quality, st.get("quality") or core.DEFAULT_SETTINGS["quality"])
             self._select(self.speed, st.get("speed") or "balanced")
             self._select(self.maxh, st.get("max_height") or 0)
-            self.audio.setValue(int(st.get("audio_kbps") or 160))
+            self.audio.setValue(int(st.get("audio_kbps") or core.DEFAULT_SETTINGS["audio_kbps"]))
             self.minsave.setValue(int(st.get("min_saving") or 0))
             self.vfloor.setValue(int(round(float(st.get("retry_vmaf_floor",
                                                         core.DEFAULT_SETTINGS["retry_vmaf_floor"])))))
@@ -2028,14 +2424,9 @@ class FormatPage(Page):
                 except ValueError:
                     saved = {}
                 # Later ones win: defaults, then this kind's, then the last ones picked.
-                self.load_photo_settings({**core.DEFAULT_SETTINGS, **core.PHOTO_DEFAULTS[kind],
+                self.load_photo_settings({**core.DEFAULT_SETTINGS, **core.PHOTO_FORMAT_DEFAULTS[kind],
                                           **saved})
-            ch = self.win.chosen
-            n_ph = sum(1 for i in ch if core.is_photo(i))
-            what = (f"{len(ch) - n_ph} video(s) and {n_ph} photo(s)" if n_ph
-                    else f"{len(ch)} file(s)")
-            self.est.setText(f"{what} · {core.human(sum(i['size'] for i in ch))} · "
-                             f"{core.hms(sum(i['duration'] for i in ch))} of video. "
+            self.est.setText(f"{core.contents_text(self.win.chosen)}. "
                              "Encoded files wait in a hidden “.vidshrink” folder inside the source "
                              "folder until you review them.")
         self.refresh_backends()
@@ -2140,6 +2531,8 @@ class FormatPage(Page):
         b = self.backend.currentData()
         custom = self.quality.currentData() == "custom"
         self.qvalue.setEnabled(custom)
+        if b:                                  # the encoder's own scale
+            self.qvalue.setMaximum(core.quality_max(core.TARGETS[self.target_key()]["codec"], b))
         if b and not custom:
             s = {"target": self.target_key(), "backend": b, "quality": self.quality.currentData()}
             self.qvalue.setValue(core.quality_value(s))
@@ -2270,7 +2663,7 @@ class EncodePage(Page):
         self.slots = []
         for k in range(core.MAX_PARALLEL):
             name, bar, lbl = QtWidgets.QLabel("Current"), QtWidgets.QProgressBar(), label("", wrap=False)
-            bar.setRange(0, 1000)
+            bar.setRange(0, BAR_SCALE)
             grid.addWidget(name, 2 + 2 * k, 0)
             grid.addWidget(bar, 2 + 2 * k, 1)
             grid.addWidget(lbl, 3 + 2 * k, 1)
@@ -2292,7 +2685,8 @@ class EncodePage(Page):
             b.setMinimumWidth(110)
             row.addWidget(b)
         row.addStretch(1)
-        row.addWidget(QtWidgets.QLabel("Quality check:"))
+        self.vmaf_lbl = QtWidgets.QLabel("Video quality check:")
+        row.addWidget(self.vmaf_lbl)
         self.vmaf_live = QtWidgets.QComboBox()
         for m in core.VMAF_MODES:
             self.vmaf_live.addItem(core.VMAF_MODE_LABELS[m], m)
@@ -2360,7 +2754,7 @@ class EncodePage(Page):
         cells = [st, core.human(it["size"])]
         sort = [st, it["size"]]
         if it.get("out_size"):
-            pct = (1 - it["out_size"] / it["size"]) * 100
+            pct = core.saved_pct(it["size"], it["out_size"])
             cells += [core.human(it["out_size"]), f"{pct:.0f}%", core.quality_text(it),
                       core.hms(it.get("secs"))]
             sort += [it["out_size"], pct, it.get("vmaf") or it.get("ssim") or
@@ -2395,11 +2789,21 @@ class EncodePage(Page):
         self.vmaf_live.setCurrentIndex(max(k, 0))
         self.vmaf_live.blockSignals(False)
         t = core.TARGETS[s["target"]]
+        c = core.contents(job.items)
+        # Only what this batch holds: no H.265 or VMAF for photos, no photo
+        # formats for videos, no PNG line without PNGs.
+        for wd in (self.vmaf_lbl, self.vmaf_live):
+            wd.setVisible(bool(c["videos"]))
+        what = []
+        if c["videos"]:
+            what.append(f"videos: {t['label']} with {core.ENCODERS[(t['codec'], s['backend'])]}, "
+                        f"quality {core.quality_value(s)} ({s['quality']}), speed {s['speed']}")
+        if c["photos"]:
+            what.append(core.photo_settings_text(s, c))
         changes = len(job.data.get("history") or [])
-        kept = sum(1 for it in job.items if it.get("target") and it["target"] != s["target"])
-        self.info.setText(f"{job.data['name']} — {t['label']} with "
-                          f"{core.ENCODERS[(t['codec'], s['backend'])]}, quality "
-                          f"{core.quality_value(s)} ({s['quality']}), speed {s['speed']}"
+        kept = sum(1 for it in job.items
+                   if it.get("target") and it["target"] != job.planned_target(it))
+        self.info.setText(f"{job.data['name']} — {core.count_text(c)}\n" + "\n".join(what)
                           + (f"\nFormat changed {changes}× in this batch"
                              + (f"; {kept} finished file(s) keep an earlier format" if kept else "")
                              if changes else ""))
@@ -2571,7 +2975,7 @@ class EncodePage(Page):
         slot = e.get("slot") or 0
         name, bar, lbl = self.slots[min(slot, len(self.slots) - 1)]
         if t == "start":
-            self.overall.setRange(0, 1000)
+            self.overall.setRange(0, BAR_SCALE)
             self._show_slots(max(1, e.get("workers") or 1))
             self._flight, self._of, self._finished, self._eta = {}, e["todo"], 0, None
             self._batch_line()
@@ -2610,8 +3014,8 @@ class EncodePage(Page):
             if it:
                 self.update_row(it, "compressing…")
         elif t == "progress" and e.get("step") is not None:
-            self.overall.setValue(int(e["overall"] * 1000))
-            bar.setValue(int(e["overall"] * 1000))
+            self.overall.setValue(int(e["overall"] * BAR_SCALE))
+            bar.setValue(int(e["overall"] * BAR_SCALE))
             self._eta = e.get("eta")
             self._batch_line()
             lbl.setText(f"{e['rel']} — {e['step']}")
@@ -2631,8 +3035,8 @@ class EncodePage(Page):
                 self.update_row(it, "encoding…")
             self.say(f"[{e['n']}/{e['of']}] {e['rel']}")
         elif t == "progress":
-            bar.setValue(int(e["fraction"] * 1000))
-            self.overall.setValue(int(e["overall"] * 1000))
+            bar.setValue(int(e["fraction"] * BAR_SCALE))
+            self.overall.setValue(int(e["overall"] * BAR_SCALE))
             self._eta = e.get("eta")
             self._batch_line()
             lbl.setText(f"{e['rel']} — {e['fraction'] * 100:.0f}% · "
@@ -2657,7 +3061,7 @@ class EncodePage(Page):
             self.say(f"   {e['rel']}: q{e['next_q']} scored {got}, under {e['floor']:g} — "
                      f"keeping the sharper q{e['q']}")
         elif t == "measuring":
-            bar.setValue(1000)
+            bar.setValue(BAR_SCALE)
             lbl.setText(f"{e['rel']} — measuring quality (VMAF)…")
             if it:
                 self.update_row(it, "measuring…")
@@ -2668,7 +3072,7 @@ class EncodePage(Page):
             self._finished += 1
             self._batch_line()
             if t == "item_done":
-                pct = (1 - e["out_size"] / e["size"]) * 100
+                pct = core.saved_pct(e["size"], e["out_size"])
                 q = (", identical pixels" if e.get("exact") else
                      ", " + core.quality_text(e) if e.get("ssim") is not None else
                      f", VMAF {e['vmaf']}" if e.get("vmaf") is not None else "")
@@ -2849,7 +3253,7 @@ class ReviewPage(Page):
         o = it.get("out_info") or {}
         warn = core.playback_warning(self.win.job, it)
         down = core.output_downscale(it)
-        pct = (1 - it["out_size"] / it["size"]) * 100 if it.get("out_size") else None
+        pct = core.saved_pct(it["size"], it["out_size"]) if it.get("out_size") else None
         if it["applied"]:
             decision = "✔ " + it["applied"]
         elif it["status"] == "failed":
@@ -2897,7 +3301,7 @@ class ReviewPage(Page):
         _, freed = core.plan(job)
         txt = f"{c['done']} to review, {c['applied']} applied, {c['failed']} failed"
         if src:
-            txt += f" · {core.human(src)} → {core.human(out)} ({(1 - out / src) * 100:.0f}% smaller)"
+            txt += f" · {core.human(src)} → {core.human(out)} ({core.saved_pct(src, out):.0f}% smaller)"
         txt += f" · {c['undecided']} undecided · decisions so far free {core.human(freed)}"
         left = sum(1 for it in job.items if it["status"] == "skipped" and it.get("keep")
                    and not it["applied"])
@@ -3055,7 +3459,7 @@ class ReviewPage(Page):
                          + core.quality_text(it, full=True))
         if it.get("trials"):
             # A trial is (q, bytes, SSIM[, passed, scores]): older batches have 3 fields.
-            notes.append("Quality search on 16 tiles of the photo: " + ", ".join(
+            notes.append(f"Quality search on {core.imgshrink.TILES} tiles of the photo: " + ", ".join(
                 f"q{t[0]} SSIM {t[2]:.3f}" + ("" if len(t) < 4 else " ✓" if t[3] else " ✗")
                 for t in it["trials"])
                 + (f" → q{it['q']}" if it.get("q") else ""))

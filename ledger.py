@@ -34,6 +34,7 @@ import threading
 import time
 
 SCHEMA_VERSION = 2          # 2: files.scores (photo checks)
+BUSY_TIMEOUT_S = 5.0     # how long a write waits for another process's (GUI + CLI at once)
 FP_CHUNK = 64 * 1024
 
 _tls = threading.local()
@@ -100,10 +101,11 @@ def connect():
     if c is not None and getattr(_tls, "path", None) == path:
         return c
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    c = sqlite3.connect(path, timeout=5.0, isolation_level=None, check_same_thread=False)
+    c = sqlite3.connect(path, timeout=BUSY_TIMEOUT_S, isolation_level=None,
+                        check_same_thread=False)
     c.execute("PRAGMA journal_mode=WAL")
     c.execute("PRAGMA synchronous=NORMAL")
-    c.execute("PRAGMA busy_timeout=5000")
+    c.execute(f"PRAGMA busy_timeout={int(BUSY_TIMEOUT_S * 1000)}")
     with _lock:
         c.executescript(SCHEMA)
         cols = {r[1] for r in c.execute("PRAGMA table_info(files)")}
