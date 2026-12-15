@@ -3,7 +3,7 @@
 The major fixes, with what was measured. The details are in
 [VIDSHRINK_NOTES.md](VIDSHRINK_NOTES.md), under the headings named here.
 
-## Since 0.1.1 (2026-12-15)
+## 0.2 (2026-12-15)
 
 ### Send to phone: batched, 35× faster
 - **Before:** 3.6 s a photo, about 9 hours for 9,000. The copy itself was not
