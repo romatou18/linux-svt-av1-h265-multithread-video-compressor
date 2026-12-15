@@ -198,6 +198,31 @@ min_saving set high to force a retry. "Measured" counts VMAF runs per file:
 | Stop during the retry | q25 2.8 MB | back to pending, no files left | 0 |
 | QSV / NVENC, floor 50 | q24→q27 (97.55) / q27→q30 (95.08) | the retry | 1 |
 
+### Quality check modes (2026-12-15)
+
+`measure_vmaf` (on/off) became `vmaf`: `every` / `retries` / `off`
+(`VMAF_MODES`, `vmaf_mode()`). Batches saved before keep working:
+`measure_vmaf: true` reads as `every`, `false` as `off`. The GUI has the same
+three-way combo on the Format page and live on the Encode page (from the next
+file); the CLI has `--vmaf every|retries|off`, with `--no-vmaf` kept as `off`.
+
+Why a middle mode: VMAF on a 15 s window can take as long as the encode
+itself, but the retries need it, and with VMAF off they are lost.
+"Only when retrying" keeps the retries' safety and skips the score on files
+that save enough at the first try, which is most of them.
+
+Same synthetic clip and harness as above, HEVC CPU. "Measured" counts VMAF runs:
+
+| mode | case | kept | measured | Review |
+|---|---|---|---|---|
+| every | saves enough | q25, VMAF 96.28 | 1 | 96.3 |
+| retries | saves enough | q25 | 0 | – |
+| retries | min_saving 97, floor 50 | q28 (94.5) | 1 (the retry) | 94.5 |
+| off | min_saving 97 | q25, not retried, noted | 0 | – |
+
+In `retries` mode a rejected retry puts the first encode back unscored (its
+Review cell shows "–"); the note still gives the retry's score.
+
 ## VMAF on this footage
 
 Ceilings are low: about 89–92 even at q20. Both clips are noisy, and VMAF
@@ -557,6 +582,76 @@ Results that came out smaller carry a "DOWNSCALED from … to …" note. Review
 marks them ↓, and Apply names every original that would be replaced by a
 smaller version.
 
+### Non-square pixels (fixed 2026-12-15)
+
+The short side was measured on the **stored** frame. With non-square pixels
+that is not the picture people see. A 1920×1080 clip with pixels 27:80 is
+shown 648×1080, portrait; at "480p" it came out 854×480 stored, i.e. 288×480
+shown: a third of the asked size. PAL 16:9 DVDs (720×576, SAR 64:45, shown
+1024×576) were scaled on 576 instead of their shown 576 short side, which
+happened to agree, but their confirmation dialog showed 720×576.
+
+The fix:
+- `probe` records `sar` ("64:45"; None for square or unknown pixels).
+- `display_size()`/`displayed()` apply rotation, then the pixel aspect to the
+  width (ffmpeg's convention after autorotate). The short/long side caps, the
+  planned-downscale list, the confirmation dialog and the "DOWNSCALED" note
+  all use the shown size.
+- The CPU filter uses `iw*sar` (ffmpeg's scale filter exposes `sar`, 1 when
+  the stream declares none).
+- `_finish` now **fails a result whose shown shape differs from the
+  source's by more than 1.5%**. This is the lesson from the phone app (GIF
+  Shrink), where a lost pixel aspect stretched a portrait clip while passing
+  every other check. Forcing `setsar=1` onto the 27:80 clip is caught:
+  "picture shape changed: shown 648×1080, output shown 1920×1080".
+
+ffmpeg itself keeps the pixel aspect on every path. Measured 2026-12-15 on
+synthetic clips, HEVC CPU / QSV / VA-API / NVENC and SVT-AV1:
+
+| source (stored, SAR, shown) | "480p" output stored | SAR | shown |
+|---|---|---|---|
+| 720×576, 64:45, 1024×576 | 600×480 (all paths) | 64:45 | 853×480 |
+| 1920×1080, 27:80, 648×1080 | 1422×800 (all paths) | CPU 80:237, GPU 27:80 | 480×800 (GPU: 0.08% rounding drift) |
+
+Without a size limit every path gives back the stored size and SAR unchanged.
+
+## Camera footage: GoPro telemetry, Canon .THM dates (2026-12-15)
+
+**GoPro telemetry was dropped** until now: `build_command` mapped only the
+picture and the audio. GoPro writes GPS, accelerometer and gyro samples in a
+`meta` track (`gpmd`, handler "GoPro MET"), which GoPro Player's horizon
+levelling and GPS overlays need. Now:
+- `probe` lists the data tracks other than timecode (`info["data"]`). The
+  timecode track is still rebuilt with `-timecode`: ffmpeg cannot copy `tmcd`.
+- MP4 outputs map them with `-c:d copy`, the rule `recompress.py`'s
+  `stream_plan()` already used. The note says "telemetry kept: GoPro MET".
+- WebM cannot hold them: the Format page shows an orange warning naming the
+  files, and the note says "telemetry not carried".
+- If the muxer refuses the track, the encode runs again without it (after the
+  GPU → CPU decode fallback), and the note says "telemetry NOT carried: the
+  MP4 muxer refused it". `it["telemetry"]` is `kept` / `dropped`.
+- `_finish` counts the data packets of source and output
+  (`ffprobe -count_packets`). A missing track fails the file; a different
+  codec tag or packet count is noted.
+- **Not yet tested on a real GoPro file.** ffmpeg cannot create a `gpmd` track
+  from scratch here (no raw data demuxer it will mux into MP4), so the tests
+  forced a fake track description: the command maps it, WebM warns, and a
+  refused mux falls back with its note. Still to do on a real clip: packets
+  kept, the codec tag still `gpmd`, and GoPro Player reading the result.
+
+**Canon `.THM` date.** Older Canon cameras write `MVI_1234.THM` beside
+`MVI_1234.AVI` or `.MOV`: a small JPEG whose EXIF has the capture date the
+movie may lack. `capture_time()` now reads it when the movie itself gives
+exiftool no date, before falling back to the file mtime. Test: a synthetic
+MJPEG AVI with mtime 2020-01-01 and a THM dated 2009:07:14 15:42:10 got
+`creation_time` 2009-07-14T03:42:10Z (camera clock read in this machine's
+zone, NZST); without the THM, the mtime.
+
+**Not videos to vidshrink:** GoPro `.LRV` (low-res previews) and `.THM`
+(thumbnails), and `.360` (spherical, two streams to stitch) are not in
+`VIDEO_EXTS`, so they are never listed or touched. Apply leaves the `.THM`
+beside the new `.mp4`.
+
 ## NVENC (RTX A3000 Laptop, driver 620.73.04)
 
 Measured 2026-12-08, the day the driver went in.
@@ -603,3 +698,73 @@ engine is shared, but one file's VMAF overlaps the next file's encode.
 
 **AV1:** Ampere has no AV1 encoder (`av1_nvenc`: "No capable devices found").
 NVDEC does decode AV1.
+
+## History database (ledger.py, 2026-12-15)
+
+**Why a database beside the JSON.** A batch's JSON file is its crash-safe
+working state, written atomically on every change, and deleted with the
+batch. Nothing remembered what was done once a batch was gone, so a rescan
+offered the same files again, results included. The history database keeps
+that memory. The JSON stays the source of truth for a live batch.
+
+**One hook.** `Job.save()` writes the JSON, then calls `ledger.sync(job)`.
+Every change goes through `save()`: encode results, decisions, Apply, held
+files. So the database follows without separate hooks.
+- `sync` keeps the last row it wrote per file in memory and writes only the
+  files that changed, in one transaction with the batch row.
+- `Job.delete()` sets `deleted_at` and keeps the rows.
+- `Job.list_all()` imports batches older than the database, once each.
+
+**Tables.**
+
+| table | contents |
+|---|---|
+| `batches` | name, created, source root, phone, settings, state, counts, bytes in/out/saved, saved by replacements actually applied, seconds |
+| `files` | per file: kind, size, codec, size in pixels, duration, status, target, output size, quality and its metric (`vmaf`, `ssim`, `exact`), encoder q, attempts, notes, error, decision, applied action, final path |
+| `handled` | path, size, mtime, fingerprint, role (`result`, `original_kept`, `phone`), batch, phone serial and path |
+
+The `files` table also has empty `source_class`/`source_signals` columns, for
+the source classifier.
+
+**Recognising handled files.**
+- The same path with the same size and time matches at once.
+- Otherwise the file's fingerprint is compared, read only when its size equals
+  a handled file's size.
+- Fingerprint: size + SHA-1 of the first and last 64 KiB (128 KiB read).
+- Tested: a kept original moved to another folder and renamed is still
+  recognised; a file of the same size with other content is not.
+
+**Failure policy.**
+- WAL journal, `synchronous=NORMAL`, 5 s busy timeout: the GUI and a CLI run
+  can share the database.
+- One connection per thread.
+- Any database error is reported once on stderr and kept in
+  `ledger.last_error`. The encode, the save and the Apply go on. Tested with a
+  database path that cannot be created: the batch JSON was still saved.
+
+**Not built yet:**
+- the Statistics dialog and `vidshrink.py stats`. The queries exist:
+  `stats(by)`, `totals()`, `failures()`;
+- the phone "handled" rows from `phonesync` pushes. `record_phone()` exists, but
+  the push does not call it yet; it comes with multi-folder phone batches.
+
+Coalesced saves came with photos in batches: photo results go through
+`Job.save_soon()`, at most one JSON write (and one `sync`) a second, with a
+final `flush()`. Videos still save on every change. See
+[PHOTO_NOTES.md](PHOTO_NOTES.md#in-vidshrink-batches-2026-12-15).
+
+## Photos in the same batches (2026-12-15)
+
+A batch can hold photos beside videos. The Runner encodes them first, in a
+stage of their own: many at once, one `imgshrink.py serve` worker process per
+slot, the CPU budget split between them. Then come the videos, as before. The
+video settings (target, Resolution, VMAF, retries, playback hold) never apply
+to photos: they have their own (`photo_jpeg`, `photo_png`, `photo_quality`...).
+Design, results and tests: [PHOTO_NOTES.md](PHOTO_NOTES.md#in-vidshrink-batches-2026-12-15).
+
+`photo_check` picks how lossy photos are judged: `luma` (the app's brightness SSIM),
+`texture`, `color`, `ssimulacra2`, joined by `+`; new batches get `luma+texture`, and
+a batch made before the setting existed keeps `luma`. Each photo keeps `scores` (every
+measured value) and `checks`; the history database stores them in `files.scores`
+(schema 2: a version 1 database gets the column on first open). Floors and
+measurements: [PHOTO_NOTES.md](PHOTO_NOTES.md#checks-beyond-brightness-2026-12-15).

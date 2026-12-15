@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """
 vidshrink -- recompress old videos (Canon MOV/AVI, camcorder MTS/MPG, old-phone
-3GP, DivX/Xvid AVI, WMV...) to HEVC, AV1 or WebM in resumable batches, then
-review each result before anything is replaced.
+3GP, DivX/Xvid AVI, WMV...) to HEVC, AV1 or WebM, and JPEG/PNG photos to JPEG XL,
+HEIC or WebP, in resumable batches, then review each result before anything is
+replaced.
 
     vidshrink.py scan DIR                       what is there, by codec
-    vidshrink.py new DIR --min-size 20M         create a batch (prints its id)
+    vidshrink.py new DIR --min-size 20M         create a batch (prints its id);
+                                                photos too unless --types videos
     vidshrink.py run JOB                        encode; Ctrl-C stops, re-run resumes
     vidshrink.py choose JOB                     files held because the phone's Gallery
                                                 could not play them: original, downscale
@@ -35,10 +37,17 @@ def need_ffmpeg():
                                    "ffmpeg and ffprobe)")
 
 
-def select(infos, min_size, codecs, include_efficient):
+def select(infos, min_size, codecs, include_efficient, include_handled=False,
+           photo_min_size=0):
+    """The scanned files a new batch takes. Photos have their own size floor,
+    and a photo that must stay as it is (motion photo...) is left out."""
     out = []
     for i in infos:
-        if i["size"] < min_size:
+        if i["size"] < (photo_min_size if core.is_photo(i) else min_size):
+            continue
+        if core.is_photo(i) and i.get("keep_reason"):
+            continue
+        if i.get("handled") and not include_handled:
             continue
         if codecs and i["vcodec"] not in codecs:
             continue
@@ -48,13 +57,17 @@ def select(infos, min_size, codecs, include_efficient):
     return out
 
 
-def do_scan(root, recursive=True, verbose=False):
+TYPES = {"all": core.MEDIA_EXTS, "videos": core.VIDEO_EXTS, "photos": core.IMAGE_EXTS}
+
+
+def do_scan(root, recursive=True, verbose=False, types="all", photo_min_size=None):
     def prog(done, total, rel):
         print(f"\r  analysing {done}/{total} ", end="", flush=True)
     rep = {}
-    infos = core.scan(root, recursive=recursive, progress=prog, report=rep)
+    infos = core.scan(root, recursive=recursive, progress=prog, report=rep, exts=TYPES[types],
+                      photo_min_size=photo_min_size)
     print("\r" + " " * 40 + "\r", end="")
-    for line in core.scan_summary(rep, len(infos)):
+    for line in core.scan_summary(rep, len(infos), infos):
         print(line)
     if verbose and rep["rejected"]:
         print("\nNot listed:")
@@ -66,6 +79,12 @@ def do_scan(root, recursive=True, verbose=False):
 
 def print_table(infos):
     for i in infos:
+        if core.is_photo(i):
+            notes = ", ".join(core.photo_notes(i))
+            print(f"  {core.human(i['size']):>10}  {'photo':>8}  {i['vcodec']:<10} "
+                  f"{'x'.join(map(str, core.shown_size(i)))} ({i['megapixels']:g} MP)"
+                  f"{'  ' + notes if notes else ''}  {i['rel']}")
+            continue
         flags = " interlaced" if i["interlaced"] else ""
         print(f"  {core.human(i['size']):>10}  {core.hms(i['duration']):>8}  "
               f"{i['vcodec']:<10} {i['width']}x{i['height']}@{i['fps']:g}"
@@ -74,8 +93,11 @@ def print_table(infos):
 
 def cmd_scan(a):
     need_ffmpeg()
-    infos = do_scan(a.dir, not a.no_recursive, verbose=a.list)
-    print(f"{len(infos)} video file(s), {core.human(sum(i['size'] for i in infos))}\n")
+    infos = do_scan(a.dir, not a.no_recursive, verbose=a.list, types=a.types)
+    n_ph = sum(1 for i in infos if core.is_photo(i))
+    print((f"{len(infos) - n_ph} video file(s) and {n_ph} photo(s)" if n_ph
+           else f"{len(infos)} video file(s)")
+          + f", {core.human(sum(i['size'] for i in infos))}\n")
     for codec, (n, b) in core.summarize(infos).items():
         mark = "  (already efficient)" if codec in core.EFFICIENT_CODECS else ""
         print(f"  {codec:<12} {n:5} files  {core.human(b):>10}  "
@@ -92,8 +114,36 @@ def cmd_encoders(a):
         print(f"  {codec:<5} " + (", ".join(f"{b} ({core.ENCODERS[(codec, b)]})" for b in avail)
                                   or "none"))
     print(f"  VMAF  {'available' if core.vmaf_available() else 'not in this ffmpeg'}")
+    ok = core.imgshrink.available_targets()
+    for fmt, f in core.imgshrink.FORMATS.items():
+        print(f"  photo {f['label']:<8} " + ("available" if fmt in ok
+                                             else "missing: " + core.imgshrink.missing_hint(fmt)))
     print(f"  discarded originals go to: "
           f"{'the recycle bin' if core.discard_mode() == 'trash' else 'permanent deletion'}")
+
+
+PHOTO_HELP = "; ".join(f"{k}: {v}" for (kind, k), v in core.PHOTO_CHOICE_LABELS.items()
+                       if kind == "jpeg")
+
+
+def photo_settings(a):
+    """The photo part of a batch's settings from `new`'s options; a format this
+    computer cannot write stops here, with what to install."""
+    s = {"photo_jpeg": a.photo_jpeg, "photo_png": a.photo_png,
+         "photo_quality": "custom" if a.photo_q else a.photo_quality,
+         "photo_q": a.photo_q or 80, "photo_min_saving": a.photo_min_saving,
+         "photo_parallel": a.photo_parallel,
+         "photo_check": core.imgshrink.checks_text(a.photo_check)}
+    if "ssimulacra2" in s["photo_check"] and not core.imgshrink.ssimulacra2_available():
+        raise SystemExit("--photo-check ssimulacra2: not installed here -- sudo dnf install "
+                         "libjxl-devtools")
+    ok = core.imgshrink.available_targets()
+    for key in ("photo_jpeg", "photo_png"):
+        fmt = s[key].split("-")[0]
+        if fmt != "keep" and fmt not in ok:
+            raise SystemExit(f"--{key.replace('_', '-')} {s[key]}: not available here -- "
+                             + core.imgshrink.missing_hint(fmt))
+    return s
 
 
 def cmd_new(a):
@@ -106,16 +156,19 @@ def cmd_new(a):
     elif backend not in backends:
         raise SystemExit(f"encoder {backend!r} is not usable for {a.target} here "
                          f"(available: {', '.join(backends) or 'none'})")
-    infos = select(do_scan(a.dir, not a.no_recursive), core.parse_size(a.min_size),
-                   set(a.codecs.split(",")) if a.codecs else None, a.include_efficient)
+    infos = select(do_scan(a.dir, not a.no_recursive, types=a.types,
+                           photo_min_size=core.parse_size(a.photo_min_size)),
+                   core.parse_size(a.min_size),
+                   set(a.codecs.split(",")) if a.codecs else None, a.include_efficient,
+                   a.include_handled, core.parse_size(a.photo_min_size))
     if not infos:
         raise SystemExit("nothing matches -- try a lower --min-size or check `scan`")
     settings = {"target": a.target, "backend": backend, "quality": a.quality,
                 "quality_value": a.crf, "speed": a.speed, "max_height": a.max_height,
                 "deinterlace": not a.no_deinterlace, "audio_kbps": a.audio_kbps,
-                "measure_vmaf": not a.no_vmaf, "min_saving": a.min_saving, "retries": a.retries,
+                "vmaf": "off" if a.no_vmaf else a.vmaf, "min_saving": a.min_saving, "retries": a.retries,
                 "retry_vmaf_floor": a.retry_vmaf, "parallel": a.parallel, "cpu_threads": a.threads,
-                "check_playback": not a.no_playback_check}
+                "check_playback": not a.no_playback_check, **photo_settings(a)}
     if a.crf is not None:
         settings["quality"] = "custom"
     s_full = dict(core.DEFAULT_SETTINGS, **settings)
@@ -133,9 +186,13 @@ def cmd_new(a):
     if down:
         job.data["downscale_ok"] = True
         job.save()
+    n_ph = sum(1 for i in infos if core.is_photo(i))
     print(f"batch {job.id}: {len(infos)} file(s), {core.human(sum(i['size'] for i in infos))}"
-          f" -> {target['label']} with {core.ENCODERS[(target['codec'], backend)]}"
-          f" at {core.quality_value(settings)}")
+          + (f" -> {target['label']} with {core.ENCODERS[(target['codec'], backend)]}"
+             f" at {core.quality_value(settings)}" if n_ph < len(infos) else ""))
+    if n_ph:
+        s_full = dict(core.DEFAULT_SETTINGS, **settings)
+        print(f"  {n_ph} photo(s): " + core.describe_settings(s_full).split("; photos: ")[1])
     print(f"staged outputs: {job.data['staging_root']}")
     if a.run:
         run_job(job, a.parallel or None)
@@ -174,10 +231,31 @@ def run_job(job, workers=None, threads=None):
     def handle(e):
         t = e["type"]
         slot = e.get("slot") or 0
-        if t == "start":
+        if t == "stage":
+            batch["photos"] = e["stage"] == "photos"
+            batch["workers"] = 1 if batch["photos"] else (e.get("workers") or 1)
+            if batch["photos"]:
+                say(f"photos: {e['todo']}, {e['workers']} at a time"
+                    + (f", {e['threads_each']} CPU thread(s) each" if e.get("threads_each")
+                       else ""), True)
+            elif e["of"] > 1:
+                say(f"videos: {e['todo']}"
+                    + (f", {e['workers']} at a time" if e["workers"] > 1 else ""), True)
+        elif t == "item_start" and batch.get("photos"):
+            pass                                 # one line per photo, when it is finished
+        elif t == "progress" and e.get("step") is not None:
+            flight[0] = [e["rel"], f"{e['rel']}: {e['step']}"]
+            batch["overall"], batch["eta"] = e["overall"], e.get("eta")
+            say(status_line())
+        elif t == "item_kept":
+            say(f"   {e['rel']}: left as it is -- {e['why']}", True)
+        elif t == "start":
             batch["workers"] = e.get("workers") or 1
+            mix = (f": {e['photos']} photo(s), then {e['videos']} video(s)" if e.get("videos")
+                   else "") if e.get("photos") else None
             say(f"{e['todo']} file(s) to encode"
-                + (f", {batch['workers']} at a time" if batch["workers"] > 1 else "")
+                + (mix if mix is not None else
+                   f", {batch['workers']} at a time" if batch["workers"] > 1 else "")
                 + (f" on {e['threads']} of {core.cpulimit.total()} CPU threads"
                    if e.get("threads") else "")
                 + ". Ctrl-C stops (resume with `run` again)"
@@ -210,7 +288,13 @@ def run_job(job, workers=None, threads=None):
         elif t == "item_done":
             flight.pop(slot, None)
             pct = (1 - e["out_size"] / e["size"]) * 100
-            q = f", VMAF {e['vmaf']}" if e.get("vmaf") is not None else ""
+            q = (", identical pixels" if e.get("exact") else
+                 ", " + core.quality_text(e) if e.get("ssim") is not None else
+                 f", VMAF {e['vmaf']}" if e.get("vmaf") is not None else "")
+            if batch.get("photos"):
+                say(f"   {e['rel']}: {core.human(e['size'])} -> {core.human(e['out_size'])} "
+                    f"({pct:+.0f}% saved{q}, {core.hms(e['secs'])})", True)
+                return
             say(f"   {name(e)}done: {core.human(e['size'])} -> {core.human(e['out_size'])} "
                 f"({pct:+.0f}% saved{q}, {core.hms(e['secs'])})", True)
             if e.get("warning"):
@@ -316,10 +400,15 @@ def cmd_status(a):
           f"{core.ENCODERS[(core.TARGETS[s['target']]['codec'], s['backend'])]}"
           f" q{core.quality_value(s)} ({s['quality']}), speed {s['speed']},"
           f" {core.parallel_for(s)} file(s) at once")
+    if any(core.is_photo(it) for it in j.items):
+        print("  photos : " + core.describe_settings(s, j).split("; photos: ")[1])
+    left = sum(1 for it in j.items if it["status"] == "skipped" and it.get("keep")
+               and not it["applied"])
     print(f"  files  : {c['total']} total, {c['done']} encoded, {c['pending']} pending, "
           f"{c['failed']} failed, {c['applied']} applied, {c['undecided']} undecided"
           + (f", {c['needs_choice']} held for your choice" if c["needs_choice"] else "")
-          + (f", {c['skipped']} kept as original" if c["skipped"] else ""))
+          + (f", {c['skipped'] - left} kept as original" if c["skipped"] - left else "")
+          + (f", {left} photo(s) left as they are" if left else ""))
     if src:
         print(f"  so far : {core.human(src)} -> {core.human(out)} ({(1 - out / src) * 100:.0f}% smaller)")
     for it in j.items:
@@ -346,7 +435,10 @@ def cmd_status(a):
 def describe(it):
     i, o = it["info"], it.get("out_info") or {}
     pct = (1 - it["out_size"] / it["size"]) * 100
-    q = f"  VMAF {it['vmaf']}" if it.get("vmaf") is not None else ""
+    q = "" if core.quality_text(it) == "–" else "  " + (
+        "identical pixels" if it.get("exact") else
+        core.quality_text(it, full=True) if it.get("ssim") is not None else
+        f"VMAF {it['vmaf']}")
     return (f"{it['rel']}\n   {i['vcodec']} {i['width']}x{i['height']} "
             f"{core.human(it['size'])}  ->  {o.get('vcodec', '?')} {o.get('width')}x"
             f"{o.get('height')} {core.human(it['out_size'])}  ({pct:+.0f}% saved){q}")
@@ -509,6 +601,8 @@ def main():
 
     s = sub.add_parser("scan", help="analyse a folder")
     s.add_argument("dir")
+    s.add_argument("--types", choices=list(TYPES), default="all",
+                   help="videos, photos (JPEG, PNG) or both (default)")
     s.add_argument("--list", action="store_true", help="also list every file")
     s.add_argument("--no-recursive", action="store_true")
     s.set_defaults(fn=cmd_scan)
@@ -518,10 +612,48 @@ def main():
 
     s = sub.add_parser("new", help="create a batch from a folder")
     s.add_argument("dir")
-    s.add_argument("--min-size", default="20M", help="only files at least this big (20M, 500K, 1G)")
+    s.add_argument("--types", choices=list(TYPES), default="all",
+                   help="videos, photos (JPEG, PNG) or both (default)")
+    s.add_argument("--min-size", default="20M", help="only videos at least this big (20M, 500K, 1G)")
+    s.add_argument("--photo-min-size", default="0",
+                   help="only photos at least this big (default: every size)")
+    pc = core.PHOTO_DEFAULTS["pc"]
+    s.add_argument("--photo-jpeg", choices=core.PHOTO_CHOICES["jpeg"], default=pc["photo_jpeg"],
+                   help="what JPEG photos become (default: %(default)s, the byte-exact JPEG XL "
+                        "repack; a phone's Gallery cannot show .jxl: use heic or webp for "
+                        "photos going back to a phone)")
+    s.add_argument("--photo-png", choices=core.PHOTO_CHOICES["png"], default=pc["photo_png"],
+                   help="what PNG images become (default: %(default)s)")
+    s.add_argument("--photo-quality", choices=list(core.imgshrink.TIERS), default="balanced",
+                   help="lossy photo formats: compress as far as the photo still passes "
+                        "the checks (--photo-check) at this tier's floors; brightness SSIM "
+                        + ", ".join(f"{k} {v}" for k, v in core.imgshrink.TIERS.items())
+                        + " (with texture ticked, one tier lower: " + ", ".join(
+                            f"{k} {v}" for k, v in core.imgshrink.LUMA_UNDER_TEXTURE.items())
+                        + "); texture kept " + ", ".join(
+                            f"{k} {v['texture']:.0%}%" for k, v in core.imgshrink.FLOORS.items()))
+    s.add_argument("--photo-check", default=core.DEFAULT_SETTINGS["photo_check"],
+                   metavar="CHECKS",
+                   help="how lossy photos are judged: any of "
+                        + ", ".join(core.imgshrink.CHECKS) + " joined by + (a photo must "
+                        "pass all; default %(default)s). " + "; ".join(
+                            f"{k}: {v}" for k, v in core.imgshrink.CHECK_HELP.items())
+                        .replace("%", "%%"))         # argparse formats help with %
+    s.add_argument("--photo-q", type=int, metavar="Q",
+                   help="lossy photo formats: this encoder quality (1-100) for every photo, "
+                        "no search")
+    s.add_argument("--photo-min-saving", type=float, default=core.imgshrink.MIN_SAVING,
+                   help="a lossy photo result must be at least this %% smaller, or the "
+                        "original stays (default %(default)s)")
+    s.add_argument("--photo-parallel", type=int, default=0, metavar="N",
+                   help="photos processed at once (0 = one per CPU thread allowed, as memory "
+                        "allows)")
     s.add_argument("--codecs", help="only these source codecs, comma-separated (see `scan`)")
     s.add_argument("--include-efficient", action="store_true",
                    help="also take HEVC/AV1/VP9 sources (skipped by default)")
+    s.add_argument("--include-handled", action="store_true",
+                   help="also take files vidshrink already handled (its results, originals "
+                        "kept after review; skipped by default, from the history database)")
     s.add_argument("--target", choices=list(core.TARGETS), default="hevc")
     s.add_argument("--encoder", choices=["auto", "cpu", "qsv", "nvenc", "vaapi"], default="auto",
                    help="auto = software (smallest files); hardware is faster, files larger")
@@ -541,7 +673,11 @@ def main():
     s.add_argument("--retry-vmaf", type=float, default=core.DEFAULT_SETTINGS["retry_vmaf_floor"],
                    help="a stronger re-encode is kept only at this VMAF or more, else the "
                         "first, sharper encode stays (default %(default)g)")
-    s.add_argument("--no-vmaf", action="store_true", help="skip the quality measurement")
+    s.add_argument("--vmaf", choices=core.VMAF_MODES, default="every",
+                   help="quality check: every file; retries = only the stronger re-encodes it "
+                        "must judge (much faster, most files get no score); off = none, and "
+                        "no stronger re-encodes either")
+    s.add_argument("--no-vmaf", action="store_true", help="same as --vmaf off")
     s.add_argument("--no-playback-check", action="store_true",
                    help="encode even videos phones declare they cannot decode in this format "
                         "(2400x1080 AV1: fine in Google Photos, black in Samsung Gallery); "

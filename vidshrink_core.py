@@ -81,6 +81,8 @@ def tool(name):
 
 
 import cpulimit
+import imgshrink  # noqa: E402 -- photos: the phone app's pipeline, ported
+import ledger  # noqa: E402 -- the SQLite history (stdlib only)
 import math
 import playback  # noqa: E402 -- CPU budget shared with recompress/gif2video
 
@@ -227,8 +229,19 @@ VIDEO_EXTS = (".avi", ".mov", ".mp4", ".m4v", ".3gp", ".3g2", ".mpg", ".mpeg", "
               ".vob", ".mts", ".m2ts", ".ts", ".mod", ".tod", ".mkv", ".webm", ".wmv",
               ".asf", ".flv", ".f4v", ".dv", ".divx", ".xvid", ".ogv", ".rm", ".rmvb", ".mxf")
 
+# Photos taken as sources: JPEG and PNG (imgshrink.py). HEIC, WebP, JPEG XL and
+# AVIF are already modern and are not offered.
+IMAGE_EXTS = imgshrink.IMAGE_EXTS
+MEDIA_EXTS = VIDEO_EXTS + tuple(IMAGE_EXTS)
+
 # Already modern: recompressing these rarely pays, so they start unselected.
 EFFICIENT_CODECS = frozenset({"hevc", "av1", "vp9", "vvc"})
+
+
+def is_photo(x):
+    """True for a photo's info dict, or a batch item holding one."""
+    info = x.get("info", x) if isinstance(x, dict) else {}
+    return info.get("kind") == "image"
 
 CODEC_LABELS = {
     "mjpeg": "Motion JPEG (old cameras)", "mpeg4": "MPEG-4 Part 2 (DivX/Xvid/old phones)",
@@ -240,6 +253,7 @@ CODEC_LABELS = {
     "vp6f": "VP6 (FLV)", "rv40": "RealVideo 4", "rv30": "RealVideo 3", "cinepak": "Cinepak",
     "indeo5": "Indeo 5", "prores": "ProRes", "rawvideo": "Uncompressed", "hevc": "H.265 / HEVC",
     "av1": "AV1", "vp9": "VP9", "vvc": "H.266 / VVC",
+    "jpeg": "JPEG photo", "png": "PNG image (screenshots, graphics, edited photos)",
 }
 
 
@@ -345,6 +359,16 @@ def probe_ex(path, root=None, timeout=120):
         for k, v in (s.get("tags") or {}).items():
             tags.setdefault(k, v)
     pix = video.get("pix_fmt") or ""
+    sar = video.get("sample_aspect_ratio") or ""
+    if not re.fullmatch(r"[1-9]\d*:[1-9]\d*", sar) or len(set(sar.split(":"))) == 1:
+        sar = None                            # square pixels (or unknown, which players treat so)
+    # Data tracks other than timecode: GoPro's GPMF telemetry ("GoPro MET": GPS,
+    # accelerometer, gyro), "GoPro SOS"... The timecode track is rebuilt by
+    # -timecode instead: ffmpeg cannot stream-copy a tmcd track.
+    data = [{"index": s["index"], "tag": s.get("codec_tag_string") or "",
+             "handler": (s.get("tags") or {}).get("handler_name") or ""}
+            for s in streams if s.get("codec_type") == "data"
+            and s.get("codec_tag_string") != "tmcd"]
     audio = []
     for s in streams:
         if s.get("codec_type") != "audio":
@@ -370,6 +394,8 @@ def probe_ex(path, root=None, timeout=120):
         "full_range": pix.startswith("yuvj") or video.get("color_range") == "pc",
         "interlaced": (video.get("field_order") or "") in ("tt", "bb", "tb", "bt"),
         "orient": display_transpose(video),
+        "sar": sar,
+        "data": data,
         "vbitrate": _int(video.get("bit_rate")),
         "bitrate": _int(fmt.get("bit_rate")) or int(st.st_size * 8 / duration),
         "audio": audio,
@@ -379,10 +405,11 @@ def probe_ex(path, root=None, timeout=120):
 
 
 def scan(root, recursive=True, progress=None, cancel=None, workers=8, skip_dirs=(),
-         exts=VIDEO_EXTS, min_size=0, report=None):
+         exts=VIDEO_EXTS, min_size=0, report=None, photo_min_size=None):
     """Probe the files under root that match the criteria.
 
-    Examined: not hidden, extension in exts, at least min_size bytes. Each examined
+    Examined: not hidden, extension in exts, at least min_size bytes (photos:
+    photo_min_size, when given: web downloads and screenshots are small). Each examined
     file ends up either in the returned list or in report["rejected"] with a reason;
     files that could not be read are retried once, one at a time, with a longer
     timeout (a busy USB disk or phone mount times out under parallel load).
@@ -393,6 +420,7 @@ def scan(root, recursive=True, progress=None, cancel=None, workers=8, skip_dirs=
     exts = tuple(e.lower() for e in exts)
     rep = report if report is not None else {}
     rep.update(root=root, recursive=recursive, exts=list(exts), min_size=min_size,
+               photo_min_size=photo_min_size,
                examined=0, small=0, other_type=0, hidden=0, hidden_dirs=0,
                rejected=[], cancelled=False, retried=0)
     paths = []
@@ -412,8 +440,10 @@ def scan(root, recursive=True, progress=None, cancel=None, workers=8, skip_dirs=
                 rep["other_type"] += 1
             else:
                 full = os.path.join(dirpath, n)
+                floor = (photo_min_size if photo_min_size is not None
+                         and n.lower().endswith(IMAGE_EXTS) else min_size)
                 try:
-                    small = os.path.getsize(full) < min_size
+                    small = os.path.getsize(full) < floor
                 except OSError:
                     small = False
                 if small:
@@ -432,8 +462,13 @@ def scan(root, recursive=True, progress=None, cancel=None, workers=8, skip_dirs=
         else:
             failed.append((path, why))
 
+    def probe_any(path, root, timeout=120):
+        if path.lower().endswith(IMAGE_EXTS):
+            return probe_image(path, root)
+        return probe_ex(path, root, timeout=timeout)
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = {ex.submit(probe_ex, p, root): p for p in paths}
+        futs = {ex.submit(probe_any, p, root): p for p in paths}
         for fut in concurrent.futures.as_completed(futs):
             done += 1
             take(futs[fut], fut.result())
@@ -450,17 +485,39 @@ def scan(root, recursive=True, progress=None, cancel=None, workers=8, skip_dirs=
                 rep["cancelled"] = True
                 break
             rep["retried"] += 1
-            res = probe_ex(path, root, timeout=300)
+            res = probe_any(path, root, timeout=300)
             failed.remove((path, why))
             take(path, res)
     rep["rejected"] = sorted(([os.path.relpath(p, root), r, d] for p, (r, d) in failed),
                              key=lambda x: x[0].lower())
     found.sort(key=lambda i: i["rel"].lower())
+    mark_handled(root, found, rep)
     return found
 
 
+def mark_handled(root, infos, rep=None):
+    """info["handled"] = "result" / "original_kept" for files this app already
+    dealt with (the history database's index: same path, size and time, or
+    the same content anywhere). Select hides them unless asked to show them."""
+    idx = ledger.handled_index()
+    n = 0
+    if idx is not None and len(idx):
+        for info in infos:
+            hit = idx.match(os.path.join(root, info["rel"]), info["size"], info.get("mtime"))
+            if hit:
+                info["handled"] = hit["role"]
+                n += 1
+    if rep is not None:
+        rep["handled"] = n
+    return n
+
+
 def describe_exts(exts):
-    exts = sorted(set(exts))
+    photos = sorted(set(exts) & set(IMAGE_EXTS))
+    exts = sorted(set(exts) - set(IMAGE_EXTS))
+    if photos:
+        what = "photos (" + " ".join(photos) + ")"
+        return what if not exts else describe_exts(exts) + " and " + what
     if set(exts) >= set(VIDEO_EXTS):
         return f"any of the {len(VIDEO_EXTS)} video types"
     missing = sorted(set(VIDEO_EXTS) - set(exts))
@@ -469,20 +526,31 @@ def describe_exts(exts):
     return " ".join(exts) if exts else "(no file types)"
 
 
-def scan_summary(rep, n_found):
+def scan_summary(rep, n_found, infos=None):
     """Plain-language account of a scan: the criteria, and where every file went."""
     where = "including subfolders" if rep.get("recursive", True) else "this folder only"
+    floors = []
+    if rep.get("min_size"):
+        floors.append(f"at least {human(rep['min_size'])}")
+    if rep.get("photo_min_size") is not None and set(rep.get("exts") or ()) & set(IMAGE_EXTS):
+        floors.append(f"photos at least {human(rep['photo_min_size'])}"
+                      if rep["photo_min_size"] else "photos of any size")
     lines = [f"Folder: {rep['root']} ({where})",
              f"Examined {rep['examined']} file(s): type {describe_exts(rep['exts'])}"
-             + (f", at least {human(rep['min_size'])}" if rep.get("min_size") else "")]
+             + (", " + ", ".join(floors) if floors else "")]
     by = {}
     for _, reason, _ in rep.get("rejected", []):
         by[reason] = by.get(reason, 0) + 1
-    lines.append(f"  {n_found} video(s) found")
+    n_photos = sum(1 for i in infos or () if is_photo(i))
+    found = (f"{n_found - n_photos} video(s) and {n_photos} photo(s) found" if n_photos
+             else f"{n_found} video(s) found")
+    lines.append(f"  {found}"
+                 + (f", {rep['handled']} of them already handled by vidshrink (hidden in "
+                    "Select unless you show them)" if rep.get("handled") else ""))
     for reason, label in REJECT_REASONS.items():
         if by.get(reason):
             lines.append(f"  {by[reason]} {label}")
-    skipped = [(rep.get("small", 0), f"smaller than {human(rep.get('min_size', 0))}"),
+    skipped = [(rep.get("small", 0), "smaller than the minimum size"),
                (rep.get("other_type", 0), "other file types"),
                (rep.get("hidden", 0), "hidden files"),
                (rep.get("hidden_dirs", 0), "hidden folders (incl. .vidshrink staging)")]
@@ -504,6 +572,161 @@ def summarize(infos):
         c, b = out.get(i["vcodec"], (0, 0))
         out[i["vcodec"]] = (c + 1, b + i["size"])
     return dict(sorted(out.items(), key=lambda kv: -kv[1][1]))
+
+
+# =============================================================== photos
+
+# Output formats for photos, beside the video TARGETS (an item's "target").
+PHOTO_TARGETS = {
+    f"photo-{k}": {"label": v["label"], "codec": k, "ext": v["ext"], "kind": "image"}
+    for k, v in imgshrink.FORMATS.items()}
+
+# What each kind of photo can become: "<format>" (lossy, searched to the
+# quality tier), "<format>-lossless" (identical pixels; JPEG -> JPEG XL is the
+# byte-exact repack), or "keep" (left as it is).
+PHOTO_CHOICES = {
+    "jpeg": ("jxl-lossless", "heic", "webp", "jxl", "keep"),
+    "png": ("webp-lossless", "jxl-lossless", "webp", "jxl", "heic", "keep"),
+}
+PHOTO_CHOICE_LABELS = {
+    ("jpeg", "jxl-lossless"): "JPEG XL, lossless repack: about 20% smaller, byte-exact "
+                              "(not shown by Samsung Gallery)",
+    ("jpeg", "heic"): "HEIC: smallest; Samsung Gallery and iPhones show it",
+    ("jpeg", "webp"): "WebP: smaller; shown by every phone and browser",
+    ("jpeg", "jxl"): "JPEG XL, lossy (not shown by Samsung Gallery)",
+    ("jpeg", "keep"): "Leave JPEGs as they are",
+    ("png", "webp-lossless"): "WebP, lossless: identical pixels, shown everywhere",
+    ("png", "jxl-lossless"): "JPEG XL, lossless: identical pixels, smallest "
+                             "(not shown by Samsung Gallery)",
+    ("png", "webp"): "WebP, lossy",
+    ("png", "jxl"): "JPEG XL, lossy",
+    ("png", "heic"): "HEIC, lossy (transparency filled with white)",
+    ("png", "keep"): "Leave PNGs as they are",
+}
+# The user's choice (2026-12-15): a phone batch goes to what its Gallery shows,
+# a PC batch to the most compact exact form.
+PHOTO_DEFAULTS = {"phone": {"photo_jpeg": "heic", "photo_png": "webp-lossless"},
+                  "pc": {"photo_jpeg": "jxl-lossless", "photo_png": "jxl-lossless"}}
+PHOTO_QUALITIES = ("small", "balanced", "high", "custom")
+PHOTO_KEYS = ("photo_jpeg", "photo_png", "photo_quality", "photo_q", "photo_min_saving",
+              "photo_check")
+
+
+def target_info(key):
+    """A video target, a photo target, or a neutral entry for a photo left as is."""
+    return TARGETS.get(key) or PHOTO_TARGETS.get(key) or \
+        {"label": "unchanged", "codec": "", "ext": "", "kind": "image"}
+
+
+def photo_choice(settings, info):
+    return settings.get("photo_png" if info.get("vcodec") == "png" else "photo_jpeg") or "keep"
+
+
+def photo_plan(settings, info):
+    """(target key, imgshrink options) for one photo, or (None, None) when the
+    batch leaves this kind of photo as it is."""
+    choice = photo_choice(settings, info)
+    if choice == "keep":
+        return None, None
+    lossless = choice.endswith("-lossless")
+    fmt = choice[:-len("-lossless")] if lossless else choice
+    quality = settings.get("photo_quality") or "balanced"
+    opts = {"target": fmt,
+            "mode": "lossless" if lossless else "custom" if quality == "custom" else "tier",
+            "tier": quality if quality in imgshrink.TIERS else "balanced",
+            "q": int(settings.get("photo_q") or 80),
+            "min_saving": float(settings.get("photo_min_saving", imgshrink.MIN_SAVING)),
+            # A batch from before the checks were selectable was judged on luma only.
+            "check": imgshrink.checks_text(settings.get("photo_check") or "luma")}
+    return f"photo-{fmt}", opts
+
+
+def photo_parallel_for(settings, threads, megapixels=12.0, targets=None):
+    """Photos processed at once: the setting, or Automatic (one per CPU thread of
+    the budget, as few as the free memory allows for the heaviest of the
+    formats `targets` the batch writes; see PHOTO_NOTES.md)."""
+    n = int(settings.get("photo_parallel") or 0)
+    return max(1, n) if n > 0 else imgshrink.auto_workers(threads, megapixels, targets)
+
+
+def quality_text(it, full=False):
+    """The quality column: VMAF for a video, "exact" for a lossless photo, else
+    its SSIM and what the batch's other ticked checks measured (texture kept,
+    colour difference, ssimulacra2). full: every score measured, with names."""
+    if it.get("exact"):
+        return "exact"
+    if it.get("ssim") is not None:
+        sc = it.get("scores") or {}
+        parts = [f"SSIM {it['ssim']:.3f}"]
+        if sc.get("texture") is not None:
+            parts.append(f"texture {sc['texture']:.0%}" + (
+                f" (worst areas {sc['texture_low']:.0%})" if full else ""))
+        if sc.get("de99") is not None:
+            parts.append(f"ΔE {sc['de99']:.1f}" + (" (worst 1%)" if full else ""))
+        if sc.get("s2") is not None:
+            parts.append(f"ssimulacra2 {sc['s2']:.1f}" if full else f"s2 {sc['s2']:.0f}")
+        return " · ".join(parts)
+    if it.get("vmaf") is not None:
+        return f"{it['vmaf']:.1f}"
+    return "–"
+
+
+def checks_label(settings):
+    """'Brightness + Texture (fine detail)': the photo checks a batch uses."""
+    return " + ".join(imgshrink.CHECK_LABELS[c] for c in
+                      imgshrink.parse_checks(settings.get("photo_check") or "luma"))
+
+
+def probe_image(path, root=None, timeout=None):
+    """(info, None) for a JPEG or PNG, read from its headers only (imgshrink.inspect);
+    (None, (reason, detail)) otherwise. The info has the fields the video pages
+    read, so photos list beside videos."""
+    try:
+        st = os.stat(path)
+        i = imgshrink.inspect(path)
+    except imgshrink.NotAnImage as e:
+        return None, ("not_media", str(e))
+    except OSError as e:
+        return None, ("unreadable", str(e))
+    keep = i.keep_reason() or ("CMYK JPEG (a print file): its colours would change"
+                               if i.components == 4 else None)
+    # EXIF Orientation, the video pages' "orient": what is shown is turned.
+    # Pillow reads it from the header without decoding the picture.
+    orient = ""
+    if i.has_exif and imgshrink.Image is not None:
+        try:
+            with imgshrink.Image.open(path) as im:
+                o = im.getexif().get(0x0112)
+            orient = {6: "clock", 5: "clock", 8: "cclock", 7: "cclock", 3: "reversal"}.get(o, "")
+        except Exception:      # noqa: BLE001 -- a damaged EXIF block: shown as stored
+            pass
+    info = {
+        "rel": os.path.relpath(path, root) if root else os.path.basename(path),
+        "ext": os.path.splitext(path)[1].lower(), "size": st.st_size, "mtime": st.st_mtime,
+        "kind": "image", "container": i.kind, "vcodec": i.kind,
+        "width": i.width, "height": i.height, "megapixels": round(i.width * i.height / 1e6, 2),
+        "duration": 0.0, "fps": 0, "frames": 1, "bitrate": 0, "vbitrate": 0, "audio": [],
+        "pix_fmt": "", "ten_bit": i.bit_depth > 8, "full_range": False, "interlaced": False,
+        "orient": orient, "sar": None, "data": [], "timecode": None, "creation_time": None,
+        "jpeg_quality": i.jpeg_quality or None, "progressive": i.progressive,
+        "has_exif": i.has_exif, "alpha": i.may_have_alpha, "bit_depth": i.bit_depth,
+        "keep_reason": keep, "extras": i.samsung_extras,
+    }
+    return info, None
+
+
+def photo_notes(info):
+    """Short facts for the Select page's Notes column."""
+    out = []
+    if info.get("jpeg_quality"):
+        out.append(f"JPEG q{info['jpeg_quality']}")
+    if info.get("vcodec") == "png" and info.get("alpha"):
+        out.append("transparency")
+    if (info.get("bit_depth") or 8) > 8:
+        out.append("16-bit")
+    if info.get("keep_reason"):
+        out.append("left as is: " + info["keep_reason"])
+    return out
 
 
 # =============================================================== targets & encoders
@@ -621,7 +844,7 @@ def _even(x):
 
 def scaled_size(info, settings):
     """(width, height) of the picture as shown after the Resolution limit, or None
-    when it is not downscaled.
+    when it is not downscaled. Photos are never resized: None.
 
     The limit is on the SHORT side, the usual meaning of "720p": 1280x720
     landscape, 720x1280 portrait. Limiting the height instead shrank portrait
@@ -636,11 +859,48 @@ def scaled_size(info, settings):
     return _even(w * fac), _even(h * fac)
 
 
+def pixel_aspect(info):
+    """Sample aspect ratio as a number: how wide one stored pixel is shown."""
+    sar = info.get("sar")
+    if not sar:
+        return 1.0
+    n, d = sar.split(":")
+    return int(n) / int(d)
+
+
+def display_size(info):
+    """(width, height) as players show the picture, floats: rotation applied, then
+    the pixel aspect, the convention ffmpeg uses on the frame after autorotate
+    (width scaled, height kept; a transpose inverts the aspect). A 720x576 PAL
+    16:9 frame is shown 1024x576; a 1920x1080 frame with pixels 27:80 is shown
+    648x1080, portrait."""
+    w, h = shown_size(info)
+    sar = pixel_aspect(info)
+    if info.get("orient") in ("clock", "cclock"):
+        sar = 1 / sar
+    return w * sar, h
+
+
+def displayed(info, size=None):
+    """(w, h) ints as shown, for a coded size after autorotate (default: the
+    file's own). Scaling keeps the pixel aspect, so it applies to both."""
+    w, h = size or shown_size(info)
+    sar = pixel_aspect(info)
+    if info.get("orient") in ("clock", "cclock"):
+        sar = 1 / sar
+    return round(w * sar), h
+
+
 def _scale_factor(info, settings):
     """How much the picture shrinks, or None. max_height caps the short side (the
     Resolution setting); max_side caps the long side (a per-file choice, to fit a
-    phone's decoder). Both are orientation-free: min/max of width and height."""
-    w, h = info.get("width") or 0, info.get("height") or 0
+    phone's decoder). Both are orientation-free: min/max of width and height,
+    measured on the picture AS SHOWN: non-square pixels count at their shown
+    width, so "480p" means 480 pixels on screen whatever the storage. Photos
+    are never resized by it."""
+    if is_photo(info):
+        return None
+    w, h = display_size(info)
     if not (w and h):
         return None
     caps = []
@@ -656,10 +916,11 @@ def _scale_expr(settings):
     """The same factor as an ffmpeg expression on the frame as it arrives (after
     autorotate), so no rotation tag can turn it the wrong way."""
     terms = []
+    # iw*sar: the shown width (ffmpeg's sar is 1 when the stream declares none).
     if int(settings.get("max_height") or 0):
-        terms.append(f"{int(settings['max_height'])}/min(iw,ih)")
+        terms.append(f"{int(settings['max_height'])}/min(iw*sar,ih)")
     if int(settings.get("max_side") or 0):
-        terms.append(f"{int(settings['max_side'])}/max(iw,ih)")
+        terms.append(f"{int(settings['max_side'])}/max(iw*sar,ih)")
     return terms[0] if len(terms) == 1 else f"min({terms[0]},{terms[1]})"
 
 
@@ -844,10 +1105,14 @@ def capture_time(info, path):
     ct = info.get("creation_time") or ""
     if ct and not ct.startswith(("1904", "1970", "0000")):
         return None                       # ffmpeg copies it with -map_metadata
-    if shutil.which("exiftool"):
+    # Older Canon cameras write MVI_1234.THM beside MVI_1234.AVI/.MOV: a small JPEG
+    # whose EXIF has the date the movie itself may lack.
+    stem = os.path.splitext(path)[0]
+    sources = [path] + [stem + e for e in (".THM", ".thm") if os.path.isfile(stem + e)]
+    for src in sources if shutil.which("exiftool") else ():
         try:
             r = run(["exiftool", "-j", "-n", "-DateTimeOriginal", "-CreateDate",
-                     "-MediaCreateDate", path], timeout=60)
+                     "-MediaCreateDate", src], timeout=60)
             rec = (json.loads(r.stdout or "[]") or [{}])[0]
         except (OSError, ValueError, subprocess.TimeoutExpired):
             rec = {}
@@ -883,7 +1148,7 @@ def quality_max(codec, backend):
     return 51
 
 
-def build_command(src, dst, info, settings, q=None, gpu=True):
+def build_command(src, dst, info, settings, q=None, gpu=True, data=True):
     """gpu=False forces the CPU-decode path (the retry when a GPU pipeline fails)."""
     target = TARGETS[settings["target"]]
     codec, backend = target["codec"], settings["backend"]
@@ -909,6 +1174,17 @@ def build_command(src, dst, info, settings, q=None, gpu=True):
             if a["codec"] not in ("unknown", "none")]
     for k in kept:
         cmd += ["-map", f"0:a:{k}"]
+    # Telemetry (GoPro GPMF) is copied as is into MP4, which can hold it; WebM cannot.
+    tracks = info.get("data") or []
+    if tracks:
+        names = ", ".join(sorted({d["handler"] or d["tag"] or "data" for d in tracks}))
+        if target["ext"] != ".mp4":
+            notes.append(f"telemetry not carried ({names}): {target['ext']} cannot hold it")
+        elif data:
+            for d in tracks:
+                cmd += ["-map", f"0:{d['index']}"]
+            cmd += ["-c:d", "copy"]
+            notes.append(f"telemetry kept: {names}")
     cmd += [*(["-vf", ",".join(vf)] if vf else []),
             *video_args(codec, backend, q, speed, info.get("ten_bit"), target["ext"]),
             *aargs, "-map_metadata", "0", "-map_chapters", "-1"]
@@ -924,6 +1200,35 @@ def build_command(src, dst, info, settings, q=None, gpu=True):
 
 
 # =============================================================== verification & quality
+
+def data_packets(path):
+    """[(codec tag, packets)] of the data tracks other than timecode, in order."""
+    try:
+        r = run([tool("ffprobe"), "-v", "error", "-select_streams", "d", "-count_packets",
+                 "-show_entries", "stream=codec_tag_string,nb_read_packets", "-of", "json",
+                 path], timeout=600)
+        streams = json.loads(r.stdout or "{}").get("streams") or []
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+    return [(x.get("codec_tag_string") or "", _int(x.get("nb_read_packets")))
+            for x in streams if x.get("codec_tag_string") != "tmcd"]
+
+
+# The quality check (VMAF) on videos: every file, only the stronger re-encodes it
+# must judge (most files are then never measured: the time saver), or none (no
+# stronger re-encodes either, as nothing would judge them).
+VMAF_MODES = ("every", "retries", "off")
+VMAF_MODE_LABELS = {"every": "Every file", "retries": "Only when retrying", "off": "Off"}
+
+
+def vmaf_mode(settings):
+    """The batch's quality-check mode. Batches from before the three modes have
+    measure_vmaf: true is "every", false is "off"."""
+    m = settings.get("vmaf")
+    if m in VMAF_MODES:
+        return m
+    return "every" if settings.get("measure_vmaf", True) else "off"
+
 
 def decodes_cleanly(path):
     r = run([tool("ffmpeg"), "-v", "error", "-nostdin", "-i", path, "-f", "null", "-"])
@@ -1053,7 +1358,9 @@ def _pid_alive(pid):
 DEFAULT_SETTINGS = {
     "target": "hevc", "backend": "cpu", "quality": "balanced", "quality_value": None,
     "speed": "balanced", "max_height": 0, "deinterlace": True, "audio_kbps": 160,
-    "measure_vmaf": True, "verify_decode": True,
+    # Quality check on videos: "every" file, only to judge stronger re-encodes
+    # ("retries"), or "off" (see VMAF_MODES).
+    "vmaf": "every", "verify_decode": True,
     # A setting that shrinks a Canon MOV by 63% made a noisy AVCHD clip 17% BIGGER
     # (measured). Below this saving, re-encode with stronger compression...
     "min_saving": 20,
@@ -1070,6 +1377,15 @@ DEFAULT_SETTINGS = {
     # Warn about results above what the phone's decoders declare (playback.py):
     # 2400x1080 AV1 plays in Google Photos but is a black screen in Samsung Gallery.
     "check_playback": True,
+    # Photos (imgshrink.py): what JPEGs and PNGs become (PHOTO_CHOICES; a new
+    # batch takes PHOTO_DEFAULTS["phone"] or ["pc"]), the quality tier of the
+    # lossy ones (SSIM targets, or "custom" with photo_q), the saving a lossy
+    # result must reach, and photos at once (0 = automatic). photo_check: how
+    # a lossy photo is judged, imgshrink.CHECKS joined by "+".
+    "photo_jpeg": "jxl-lossless", "photo_png": "jxl-lossless",
+    "photo_quality": "balanced", "photo_q": 80,
+    "photo_check": imgshrink.checks_text(imgshrink.DEFAULT_CHECKS),
+    "photo_min_saving": imgshrink.MIN_SAVING, "photo_parallel": 0,
 }
 
 MAX_PARALLEL = 2
@@ -1094,10 +1410,36 @@ DECISION_LABELS = {None: "— undecided —", "keep_original": "Keep original",
                    "keep_smaller": "Keep smaller", "keep_both": "Keep both"}
 
 
-def auto_name(source_root, settings):
-    """The name a batch gets when the user does not give one."""
-    return (f"{os.path.basename(source_root) or source_root} → "
-            f"{TARGETS[settings['target']]['label'].split('(')[0].strip()}")
+def auto_name(source_root, settings, infos=None):
+    """The name a batch gets when the user does not give one: the folder and
+    what its videos and photos become ("Camera → H.265 / HEVC + HEIC")."""
+    infos = list(infos or ())
+    photos = [i for i in infos if is_photo(i)]
+    parts = []
+    if not photos or len(photos) < len(infos):
+        parts.append(TARGETS[settings["target"]]["label"].split("(")[0].strip())
+    fmts = []
+    for i in photos:
+        f = photo_choice(settings, i).split("-")[0]
+        if f != "keep" and f in imgshrink.FORMATS and imgshrink.FORMATS[f]["label"] not in fmts:
+            fmts.append(imgshrink.FORMATS[f]["label"])
+    if photos:
+        parts.append(" + ".join(fmts) if fmts else "photos left as they are")
+    return f"{os.path.basename(source_root) or source_root} → {' + '.join(parts)}"
+
+
+def describe_settings(s, job=None):
+    """One line: the video format and, if the batch has photos, what they become."""
+    out = TARGETS[s["target"]]["label"]
+    if job is None or any(is_photo(it) for it in job.items):
+        out += ("; photos: JPEG → " + PHOTO_CHOICE_LABELS[("jpeg", s.get("photo_jpeg", "keep"))]
+                .split(":")[0] + ", PNG → "
+                + PHOTO_CHOICE_LABELS[("png", s.get("photo_png", "keep"))].split(":")[0])
+        if any(not s.get(k, "keep").endswith(("-lossless", "keep"))
+               for k in ("photo_jpeg", "photo_png")):
+            out += (f" (quality {s.get('photo_quality', 'balanced')}, checks: "
+                    f"{checks_label(s).lower()})")
+    return out
 
 
 class Job:
@@ -1116,7 +1458,7 @@ class Job:
         s = dict(DEFAULT_SETTINGS, **(settings or {}))
         data = {
             "id": jid, "version": 1,
-            "name": name or auto_name(source_root, s),
+            "name": name or auto_name(source_root, s, infos),
             "created": time.strftime("%Y-%m-%d %H:%M"),
             "source_root": source_root,
             "staging_root": os.path.abspath(staging_root) if staging_root
@@ -1150,6 +1492,31 @@ class Job:
     def save(self):
         with self.lock:
             atomic_write_json(self.path, self.data)
+            ledger.sync(self)              # the history database follows the JSON
+            self._saved_at = time.monotonic()
+            self._dirty = False
+
+    def save_soon(self, delay=1.0):
+        """save(), at most once a `delay`: a photo batch finishes several files
+        a second, and each save rewrites the whole JSON. A timer writes what
+        is left; flush() forces it. A crash loses at most `delay` of results:
+        those files are simply encoded again."""
+        with self.lock:
+            if time.monotonic() - getattr(self, "_saved_at", 0) >= delay:
+                return self.save()
+            self._dirty = True
+            if getattr(self, "_timer", None) is None:
+                self._timer = threading.Timer(delay, self.flush)
+                self._timer.daemon = True
+                self._timer.start()
+
+    def flush(self):
+        with self.lock:
+            t, self._timer = getattr(self, "_timer", None), None
+            if t is not None:
+                t.cancel()
+            if getattr(self, "_dirty", False):
+                self.save()
 
     @classmethod
     def load(cls, jid_or_path):
@@ -1167,6 +1534,7 @@ class Job:
                     jobs.append(Job.load(os.path.join(data_dir(), n)))
                 except (OSError, ValueError, KeyError):
                     continue
+        ledger.import_jobs(jobs)           # batches from before the database, once each
         return jobs
 
     @staticmethod
@@ -1259,14 +1627,20 @@ class Job:
                 pass
         if os.path.exists(self.path):
             os.unlink(self.path)
+        ledger.mark_deleted(self.id)       # its history stays
 
     # ---- paths & stats
     def src_path(self, it):
         return os.path.join(self.data["source_root"], it["rel"])
 
     def item_target(self, it):
-        """The output format of this item: the one it was encoded with, if it was."""
-        return it.get("target") or self.item_settings(it)["target"]
+        """The output format of this item: the one it was encoded with, if it was.
+        A photo's comes from the batch's photo choices (None: left as it is)."""
+        if it.get("target"):
+            return it["target"]
+        if is_photo(it):
+            return photo_plan(self.item_settings(it), it["info"])[0]
+        return self.item_settings(it)["target"]
 
     def item_settings(self, it):
         """The batch's settings with this file's own choice on top: H.265, or a
@@ -1279,7 +1653,7 @@ class Job:
         stem = os.path.splitext(it["rel"])[0]
         if os.path.normcase(stem) in self._clashing_stems():
             stem = it["rel"]        # clip.avi + clip.mov -> clip.avi.mp4, clip.mov.mp4
-        return os.path.join(self.data["staging_root"], stem + TARGETS[self.item_target(it)]["ext"])
+        return os.path.join(self.data["staging_root"], stem + target_info(self.item_target(it))["ext"])
 
     def _clashing_stems(self):
         """Stems shared by two sources in this batch. They would stage to the same
@@ -1305,14 +1679,16 @@ class Job:
             raise JobBusy("this batch is being encoded by another process; stop it first")
         old = dict(self.settings)
         redone = 0
-        same_format = settings.get("target") == old["target"]
+        same_video = settings.get("target") == old["target"]
+        same_photo = all(settings.get(k) == old.get(k) for k in PHOTO_KEYS)
         for it in self.items:
             if it["applied"]:
                 continue
+            same_format = same_photo if is_photo(it) else same_video
             if it["status"] in ("needs_choice", "skipped", "pending") and not same_format:
                 # A choice made for the old format (H.265 instead of AV1...) is moot.
                 it["status"] = "pending"
-                for k in ("choice", "override", "flag"):
+                for k in ("choice", "override", "flag", "keep"):
                     it.pop(k, None)
             if it["status"] == "done" and not redo_done:
                 it.setdefault("target", old["target"])
@@ -1326,14 +1702,17 @@ class Job:
             if it["status"] in ("done", "failed", "running"):
                 it.update(status="pending", error=None, out=None, out_size=None, out_info=None,
                           secs=None, vmaf=None, notes=[], decision=None, final=None,
-                          attempts=[], q=None)
+                          attempts=[], q=None, ssim=None, exact=False, scores=None,
+                          checks=None)
                 it.pop("target", None)
         self.data.pop("downscale_ok", None)     # agreed for the old settings, not these
         self.data.setdefault("history", []).append(
             {"until": time.strftime("%Y-%m-%d %H:%M"), "settings": old})
         self.data["settings"] = dict(DEFAULT_SETTINGS, **settings)
-        if self.data["name"] == auto_name(self.data["source_root"], old):
-            self.data["name"] = auto_name(self.data["source_root"], self.data["settings"])
+        infos = [it["info"] for it in self.items]
+        if self.data["name"] in (auto_name(self.data["source_root"], old),
+                                 auto_name(self.data["source_root"], old, infos)):
+            self.data["name"] = auto_name(self.data["source_root"], self.data["settings"], infos)
         self.save()
         return redone
 
@@ -1372,24 +1751,33 @@ class Job:
 # =============================================================== the runner
 
 class Runner:
-    """Encodes a job's pending items, up to parallel_for(settings) files at once.
+    """Encodes a job's pending items in two stages: photos first, many at once
+    (photo_parallel_for: one imgshrink worker process per slot, the CPU budget
+    split between them), then videos, up to parallel_for(settings) at once.
+    workers= overrides the video count, photo_workers= the photo one.
 
-    pause()/resume() freeze every running ffmpeg in place (SIGSTOP / NtSuspend):
-    encodes, VMAF measurements and checks alike, so nothing is lost. stop() kills
-    them; the files in progress go back to pending and restart next time. All
-    three are safe to call from another thread.
+    pause()/resume() freeze every running ffmpeg and photo worker in place
+    (SIGSTOP on the worker's process group / NtSuspend): encodes, VMAF
+    measurements and checks alike, so nothing is lost. stop() kills them; the
+    files in progress go back to pending and restart next time. All three are
+    safe to call from another thread.
 
     Events passed to on_event (a dict, from a worker thread). Per-file events carry
     "slot" (0..workers-1), the worker running that file:
-      start, item_start, progress, measuring, retry, retry_rejected (the stronger
-      encode scored under retry_vmaf_floor; the one before stands), item_held,
-      item_done, item_failed, paused, resumed, stopped, finished
+      start (todo, photos, videos), stage (stage "photos"/"videos", todo,
+      workers, threads_each), item_start, progress (photos: "step", the
+      worker's current step, and a stage-paced ETA), measuring, retry,
+      retry_rejected (the stronger encode scored under retry_vmaf_floor; the
+      one before stands), item_held, item_kept (a photo left as it is, "why"),
+      item_done (photos: "ssim", "exact"), item_failed, paused, resumed,
+      stopped, finished
     """
 
-    def __init__(self, job, on_event=None, workers=None, threads=None):
+    def __init__(self, job, on_event=None, workers=None, threads=None, photo_workers=None):
         self.job = job
         self.on_event = on_event or (lambda e: None)
         self.workers = workers          # None: parallel_for(job.settings)
+        self.photo_workers = photo_workers  # None: photo_parallel_for(job.settings, ...)
         self.threads = cpulimit.resolve(threads if threads is not None
                                         else job.settings.get("cpu_threads"))
         self._stop = threading.Event()
@@ -1400,6 +1788,8 @@ class Runner:
         self._paused_total = 0.0
         self._paused_at = None
         self._prog = {}                 # slot -> [seconds encoded, speed]
+        self._pworkers = {}             # slot -> imgshrink.Worker (photo stage)
+        self._photo_threads = [1]       # encoder threads per photo slot (split_threads)
         self._done_dur = 0.0
         self._total_dur = 1.0
 
@@ -1413,6 +1803,8 @@ class Runner:
             self._paused_at = time.time()
             for p in list(self._procs):
                 self._signal(p, _suspend)
+            for w in list(self._pworkers.values()):
+                w.suspend()
         self.on_event({"type": "paused"})
 
     def resume(self):
@@ -1425,12 +1817,16 @@ class Runner:
                 self._paused_at = None
             for p in list(self._procs):
                 self._signal(p, _resume)
+            for w in list(self._pworkers.values()):
+                w.resume()
         self._wake.set()
         self.on_event({"type": "resumed"})
 
     def stop(self):
         self._stop.set()
         with self._plock:
+            for w in list(self._pworkers.values()):
+                w.kill()                 # the photo in progress goes back to pending
             for p in list(self._procs):
                 if self._paused.is_set():
                     self._signal(p, _resume)
@@ -1512,16 +1908,61 @@ class Runner:
         for it in hold_unplayable(job):
             self.on_event({"type": "item_held", "rel": it["rel"], "why": it["flag"]})
         todo = [it for it in job.items if it["status"] == "pending" and not it["applied"]]
-        self._total_dur = sum(it["info"].get("duration") or 0 for it in todo) or 1.0
-        workers = max(1, min(self.workers or parallel_for(job.settings), len(todo) or 1))
-        self.on_event({"type": "start", "todo": len(todo), "total_duration": self._total_dur,
-                       "workers": workers, "threads": self.threads})
-        queue = list(enumerate(todo, 1))
+        photos = [it for it in todo if is_photo(it)]
+        videos = [it for it in todo if not is_photo(it)]
+        mp = max((it["info"].get("megapixels") or 12.0 for it in photos), default=12.0)
+        fmts = {o["target"] for it in photos
+                if (o := photo_plan(job.item_settings(it), it["info"])[1])}
+        p_workers = max(1, min(self.photo_workers
+                               or photo_parallel_for(job.settings, self.threads, mp, fmts),
+                               len(photos) or 1))
+        v_workers = max(1, min(self.workers or parallel_for(job.settings), len(videos) or 1))
+        self._photo_threads = imgshrink.split_threads(self.threads, p_workers)   # per slot
+        self.on_event({"type": "start", "todo": len(todo), "photos": len(photos),
+                       "videos": len(videos),
+                       "total_duration": sum(self._work(it) for it in todo) or 1.0,
+                       "workers": p_workers if photos else v_workers, "threads": self.threads})
+        numbers = {id(it): n for n, it in enumerate(photos + videos, 1)}   # the order they run
+        stages = [(name, items, w) for name, items, w in
+                  (("photos", photos, p_workers), ("videos", videos, v_workers)) if items]
+        for k, (name, items, workers) in enumerate(stages, 1):
+            if self._stop.is_set():
+                break
+            self._stage(name, items, workers, numbers, len(todo), k, len(stages))
+        job.flush()
+        stopped = self._stop.is_set()
+        self.on_event({"type": "stopped" if stopped else "finished",
+                       "counts": job.counts()})
+
+    @staticmethod
+    def _work(it):
+        """A file's share of the progress bar: seconds of video, or a photo's
+        megapixels (each stage has its own bar and ETA)."""
+        if is_photo(it):
+            return it["info"].get("megapixels") or 1.0
+        return it["info"].get("duration") or 0
+
+    def _stage(self, name, items, workers, numbers, n_total, k, n_stages):
+        """Photos (many at once, worker processes) or videos (ffmpeg)."""
+        self._total_dur = sum(self._work(it) for it in items) or 1.0
+        self._done_dur = 0.0
+        self._prog = {}
+        self._stage_t0, self._stage_p0 = time.time(), self._paused_clock()
+        if name == "photos":
+            shutil.rmtree(self._scratch(), ignore_errors=True)   # a killed worker's leftovers
+        self.on_event({"type": "stage", "stage": name, "todo": len(items), "workers": workers,
+                       "k": k, "of": n_stages, "total_duration": self._total_dur,
+                       "threads_each": (None if name != "photos" else
+                                        f"{min(self._photo_threads)}" if
+                                        min(self._photo_threads) == max(self._photo_threads)
+                                        else f"{min(self._photo_threads)}–"
+                                             f"{max(self._photo_threads)}")})
+        queue = list(items)
         qlock = threading.Lock()
 
         def worker(slot):
             _tls.runner = self
-            # Every ffmpeg this thread starts (encode, VMAF, checks) inherits it.
+            # Every process this thread starts (ffmpeg, a photo worker) inherits it.
             _tls.limited = cpulimit.limit_current_thread(self.threads)
             try:
                 while True:
@@ -1532,38 +1973,47 @@ class Runner:
                     with qlock:
                         if not queue:
                             return
-                        n, it = queue.pop(0)
+                        it = queue.pop(0)
                     with self._plock:
                         done_dur = self._done_dur
                     self.on_event({"type": "item_start", "slot": slot, "rel": it["rel"],
-                                   "n": n, "of": len(todo), "done_duration": done_dur,
-                                   "total_duration": self._total_dur})
+                                   "n": numbers[id(it)], "of": n_total, "done_duration": done_dur,
+                                   "total_duration": self._total_dur, "stage": name})
                     try:
-                        self._encode(it, slot)
+                        if name == "photos":
+                            self._encode_image(it, slot)
+                        else:
+                            self._encode(it, slot)
                     except Exception as e:     # noqa: BLE001 -- one bad file must not end the batch
                         self._fail(it, f"internal error: {type(e).__name__}: {e}", slot)
                     with self._plock:
-                        self._done_dur += it["info"].get("duration") or 0
+                        self._done_dur += self._work(it)
                         self._prog.pop(slot, None)
             finally:
+                w = self._pworkers.pop(slot, None)
+                if w is not None:
+                    w.close()
                 _tls.runner = None
 
-        threads = [threading.Thread(target=worker, args=(k,), daemon=True,
-                                    name=f"vidshrink-worker-{k}") for k in range(workers)]
+        threads = [threading.Thread(target=worker, args=(slot,), daemon=True,
+                                    name=f"vidshrink-{name}-{slot}") for slot in range(workers)]
         for t in threads:
             t.start()
         for t in threads:
             t.join()
-        stopped = self._stop.is_set()
-        self.on_event({"type": "stopped" if stopped else "finished",
-                       "counts": job.counts()})
+        if name == "photos":
+            shutil.rmtree(self._scratch(), ignore_errors=True)
+
+    def _scratch(self):
+        return os.path.join(self.job.data["staging_root"], ".scratch")
 
     def _set(self, it, save=True, **kw):
-        """Change an item under the job lock: two workers save the same JSON."""
+        """Change an item under the job lock: two workers save the same JSON.
+        Photos finish several a second: their saves are coalesced (save_soon)."""
         with self.job.lock:
             it.update(kw)
             if save:
-                self.job.save()
+                (self.job.save_soon if is_photo(it) else self.job.save)()
 
     def _encode(self, it, slot):
         job = self.job
@@ -1595,28 +2045,35 @@ class Runner:
         min_saving = float(s.get("min_saving") or 0)
         floor = 1 - min_saving / 100
         retries = int(s.get("retries") or 0)
-        checked = bool(s.get("measure_vmaf")) and vmaf_available()
+        checked = vmaf_mode(s) != "off" and vmaf_available()
         vfloor = float(s.get("retry_vmaf_floor", 90) or 0)
         keep = f"{stem}.part.keep{ext}"       # ".part." too: recover() clears it after a crash
         self._set(it, status="running", error=None, notes=[], attempts=[])
         dur = info.get("duration") or 0
         t0, p0 = time.time(), self._paused_clock()
-        gpu = True
+        gpu, data = True, True
 
         def encode(q, retry):
-            """One encode into part. With retry, a failure is not recorded:
+            """One encode into part. A failure falls back step by step: GPU decode
+            to CPU decode, then without the telemetry tracks (should the MP4 muxer
+            refuse them). With retry, the last failure is not recorded either:
             "retry" comes back, and the encode before it stands."""
-            nonlocal gpu
-            cmd, notes = build_command(src, part, info, s, q, gpu=gpu)
-            hw = "-hwaccel" in cmd
-            ok = self._ffmpeg(cmd, it, part, dur, slot, can_retry=hw or retry)
-            if ok == "retry" and hw:          # the GPU could not take this file
-                gpu = False
-                cmd, notes = build_command(src, part, info, s, q, gpu=False)
-                ok = self._ffmpeg(cmd, it, part, dur, slot, can_retry=retry)
+            nonlocal gpu, data
+            while True:
+                cmd, notes = build_command(src, part, info, s, q, gpu=gpu, data=data)
+                hw, extra = "-hwaccel" in cmd, "-c:d" in cmd
+                ok = self._ffmpeg(cmd, it, part, dur, slot, can_retry=retry or hw or extra)
+                if ok != "retry" or not (hw or extra):
+                    break
+                if hw:
+                    gpu = False               # the GPU could not take this file
+                else:
+                    data = False              # the muxer refused the telemetry
             notes = list(notes)
             if not gpu:
                 notes.append("the GPU could not decode this file; decoded on the CPU")
+            if not data:
+                notes.append("telemetry NOT carried: the MP4 muxer refused it")
             return ok, notes
 
         def drop_keep():
@@ -1639,8 +2096,8 @@ class Runner:
                 break
             if not checked:
                 extra.append(f"saved under the {min_saving:g}% asked; not re-encoded with "
-                             "stronger compression, as VMAF is off and nothing would check "
-                             "the picture")
+                             "stronger compression, as the quality check (VMAF) is off and "
+                             "nothing would check the picture")
                 break
             self.on_event({"type": "retry", "slot": slot, "rel": it["rel"], "q": q,
                            "next_q": next_q, "size": it["size"], "out_size": attempts[-1][1],
@@ -1684,7 +2141,8 @@ class Runner:
                             f"saving, kept only at VMAF {vfloor:g}+: "
                             + ", ".join(f"q{a}={human(b)}" + (f" (VMAF {c:g})" if c is not None else "")
                                         for a, b, c in attempts) + f"; kept q{q}")
-        self._set(it, save=False, q=q, notes=notes + extra)
+        self._set(it, save=False, q=q, notes=notes + extra,
+                  telemetry=None if not info.get("data") else "kept" if data else "dropped")
         return self._finish(it, src, part, final, info, st, t0, p0, slot, vmaf=vmaf)
 
     def _ffmpeg(self, cmd, it, part, dur, slot, can_retry=False):
@@ -1740,7 +2198,7 @@ class Runner:
             return False
         return True
 
-    def _progress(self, it, slot, pos, dur, speed, fps):
+    def _progress(self, it, slot, pos, dur, speed, fps, step=None):
         """Per-file fraction, batch fraction, and an ETA from every file in flight:
         what is left of the batch over the sum of their speeds."""
         with self._plock:
@@ -1749,10 +2207,122 @@ class Runner:
             rate = sum(v[1] for v in self._prog.values())
             left = self._total_dur - self._done_dur - flight
             overall = min((self._done_dur + flight) / self._total_dur, 1.0)
+        eta = max(left, 0.0) / rate if rate > 0 else None
+        if step is not None:
+            # Photos: no speed per file; the ETA comes from the stage's pace so far.
+            # (_paused_clock takes _plock: called outside it.)
+            spent = time.time() - self._stage_t0 - (self._paused_clock() - self._stage_p0)
+            done = self._done_dur + flight
+            eta = (self._total_dur - done) * spent / done if done > 0 and spent > 5 else None
         self.on_event({"type": "progress", "slot": slot, "rel": it["rel"],
                        "fraction": min(pos / dur, 1.0) if dur else 0.0,
-                       "fps": fps, "speed": speed, "overall": overall,
-                       "eta": max(left, 0.0) / rate if rate > 0 else None})
+                       "fps": fps, "speed": speed, "overall": overall, "eta": eta,
+                       "step": step})
+
+    # ---- photos
+    def _photo_worker(self, slot):
+        """This slot's photo worker: started on first use, again if one died."""
+        w = self._pworkers.get(slot)
+        if w is not None and w.alive():
+            return w
+        if w is not None:
+            w.close()
+        os.makedirs(self._scratch(), exist_ok=True)
+        w = imgshrink.Worker(scratch=self._scratch())
+        if not _tls_limited():
+            cpulimit.limit_process(w.p.pid, self.threads)      # Windows: no per-thread limit
+        with self._plock:
+            self._pworkers[slot] = w
+            if self._stop.is_set():
+                w.kill()
+            elif self._paused.is_set():       # paused while it was starting
+                w.suspend()
+        return w
+
+    def _encode_image(self, it, slot):
+        """One photo, by a worker process running imgshrink.encode_photo: the
+        quality search, the encode, the metadata and every check happen there;
+        this side stores the result. "skipped" (left as is, with the reason)
+        when the batch leaves this kind of photo alone, the photo must not be
+        recompressed (motion photo...), or the result did not save enough."""
+        job = self.job
+        src = job.src_path(it)
+        if not os.path.exists(src):
+            return self._fail(it, "source file is gone", slot)
+        st = os.stat(src)
+        if st.st_size != it["size"] or abs(st.st_mtime - it["mtime"]) > 2:
+            fresh, why = probe_image(src, job.data["source_root"])   # changed since analysis
+            if not fresh:
+                return self._fail(it, "source is no longer a readable photo", slot)
+            self._set(it, save=False, info=fresh, size=fresh["size"], mtime=fresh["mtime"])
+        s = job.item_settings(it)
+        target, opts = photo_plan(s, it["info"])
+        if target is None:
+            kind = "PNGs" if it["info"].get("vcodec") == "png" else "JPEGs"
+            return self._keep(it, f"this batch leaves {kind} as they are", slot)
+        opts["threads"] = self._photo_threads[min(slot, len(self._photo_threads) - 1)]
+        with job.lock:
+            it.pop("target", None)             # staged_path follows the current choice
+        final = job.staged_path(it)
+        os.makedirs(os.path.dirname(final), exist_ok=True)
+        _hide_on_windows(os.path.dirname(job.data["staging_root"]))
+        stem, ext = os.path.splitext(final)
+        part = f"{stem}.part{ext}"
+        self._set(it, status="running", error=None, notes=[], attempts=[])
+        t0, p0 = time.time(), self._paused_clock()
+        mp = it["info"].get("megapixels") or 1.0
+        steps = [0]
+
+        def on_step(what):
+            # No real fraction inside a photo: each step moves the bar a little.
+            steps[0] += 1
+            self._progress(it, slot, mp * min(steps[0] / 12, 0.9), mp, 0.0, None, step=what)
+
+        try:
+            res = self._photo_worker(slot).run(it["rel"], src, part, opts, on_step)
+        except (RuntimeError, OSError, ValueError) as e:
+            if os.path.exists(part):
+                os.unlink(part)
+            if self._stop.is_set():
+                return self._requeue(it, part)
+            self._pworkers.pop(slot, None)
+            return self._fail(it, f"photo worker failed: {e}", slot)
+        if self._stop.is_set():
+            return self._requeue(it, part)
+        secs = round(time.time() - t0 - (self._paused_clock() - p0), 1)
+        facts = {"ssim": res.get("ssim"), "exact": bool(res.get("exact")), "q": res.get("q"),
+                 "plan": res.get("plan"), "trials": res.get("trials") or [],
+                 "scores": res.get("scores"), "checks": res.get("checks"),
+                 "flags": res.get("flags") or [], "secs": secs}
+        notes = list(res.get("notes") or [])
+        if "flattened" in facts["flags"]:
+            notes.append("transparency filled with white (HEIC has no alpha here)")
+        if res["status"] == "done":
+            os.replace(part, final)
+            out_info = {"kind": "image", "vcodec": imgshrink.FORMATS[opts["target"]]["label"],
+                        "width": res.get("width"), "height": res.get("height"),
+                        "size": res.get("out_size")}
+            self._set(it, status="done", target=target, notes=notes, vmaf=None,
+                      out=os.path.relpath(final, job.data["staging_root"]),
+                      out_size=os.path.getsize(final), out_info=out_info, **facts)
+            self.on_event({"type": "item_done", "slot": slot, "rel": it["rel"],
+                           "size": it["size"], "out_size": it["out_size"], "vmaf": None,
+                           "ssim": it["ssim"], "exact": it["exact"], "scores": it["scores"],
+                           "secs": secs,
+                           "warning": None})
+            return None
+        if os.path.exists(part):
+            os.unlink(part)
+        if res["status"] in ("skipped", "not_worth_it"):
+            return self._keep(it, res.get("reason") or "not worth recompressing", slot,
+                              notes=notes, **facts)
+        return self._fail(it, res.get("reason") or "failed", slot)
+
+    def _keep(self, it, why, slot, notes=(), **facts):
+        """A photo left as it is: nothing staged, nothing to review."""
+        self._set(it, status="skipped", keep=why, error=None, notes=list(notes), **facts)
+        self.on_event({"type": "item_kept", "slot": slot, "rel": it["rel"], "why": why})
+        return None
 
     def _requeue(self, it, part):
         """Stopped mid-file: the partial output goes, the file waits for next time."""
@@ -1777,6 +2347,27 @@ class Runner:
         if dur and abs(out_info["duration"] - dur) > max(1.0, 0.02 * dur):
             os.unlink(part)
             return self._fail(it, f"duration {out_info['duration']:.1f}s, source {dur:.1f}s", slot)
+        # The picture must keep its shape as SHOWN (rotation and pixel aspect): a
+        # lost pixel aspect turns a portrait clip into a stretched landscape one
+        # that passes every other check (seen in the phone app, GIF Shrink).
+        (sw, sh), (ow, oh) = display_size(info), display_size(out_info)
+        if sh and oh and abs((ow / oh) / (sw / sh) - 1) > 0.015:
+            os.unlink(part)
+            return self._fail(it, f"picture shape changed: shown {wh(displayed(info))}, "
+                                  f"output shown {wh(displayed(out_info))}", slot)
+        checks = []
+        if info.get("data") and part.endswith(".mp4") and it.get("telemetry") != "dropped":
+            was, now = data_packets(src), data_packets(part)
+            if self._stop.is_set():
+                return self._requeue(it, part)
+            if len(now) < len(was):
+                os.unlink(part)
+                return self._fail(it, "telemetry track missing in the output", slot)
+            for (tag0, n0), (tag1, n1) in zip(was, now):
+                if tag0 != tag1:
+                    checks.append(f"telemetry track written as '{tag1}' (was '{tag0}')")
+                if n0 != n1:
+                    checks.append(f"telemetry: {n1} of {n0} packets")
         if s.get("verify_decode", True):
             clean = decodes_cleanly(part)
             if self._stop.is_set():
@@ -1784,8 +2375,8 @@ class Runner:
             if not clean:
                 os.unlink(part)
                 return self._fail(it, "output does not decode cleanly", slot)
-        notes = list(it["notes"]) + carry_metadata(src, part, info)
-        if vmaf is None and s.get("measure_vmaf") and vmaf_available():
+        notes = list(it["notes"]) + checks + carry_metadata(src, part, info)
+        if vmaf is None and vmaf_mode(s) == "every" and vmaf_available():
             self.on_event({"type": "measuring", "slot": slot, "rel": it["rel"]})
             vmaf = measure_vmaf(src, part, info, out_info, s)
             if self._stop.is_set():
@@ -1793,9 +2384,9 @@ class Runner:
         os.replace(part, final)
         os.utime(final, (st.st_atime, st.st_mtime))
         out_info = probe(final) or out_info
-        src_wh = shown_size(info)
-        if _shrunk(src_wh, (out_info["width"], out_info["height"])):
-            notes.append(f"DOWNSCALED from {wh(src_wh)} to {out_info['width']}×{out_info['height']}")
+        src_wh, out_wh = displayed(info), displayed(out_info)
+        if _shrunk(src_wh, out_wh):
+            notes.append(f"DOWNSCALED from {wh(src_wh)} to {wh(out_wh)}")
         secs = time.time() - t0 - (self._paused_clock() - p0)
         self._set(it, status="done", target=s["target"], notes=notes, vmaf=vmaf,
                   out=os.path.relpath(final, job.data["staging_root"]),
@@ -1818,9 +2409,10 @@ def _shrunk(src_wh, out_wh):
 
 
 def planned_downscale(info, settings):
-    """((w, h) shown now, (w, h) after) if these settings would shrink the picture."""
+    """((w, h) shown now, (w, h) shown after) if these settings would shrink the
+    picture. Shown sizes: rotation and non-square pixels applied."""
     size = scaled_size(info, settings)
-    return (shown_size(info), size) if size else None
+    return (displayed(info), displayed(info, size)) if size else None
 
 
 def output_downscale(it):
@@ -1829,7 +2421,7 @@ def output_downscale(it):
     o = it.get("out_info")
     if not o or not o.get("width"):
         return None
-    src, out = shown_size(it["info"]), (o["width"], o["height"])
+    src, out = displayed(it["info"]), displayed(o)
     return (src, out) if _shrunk(src, out) else None
 
 
@@ -1881,7 +2473,7 @@ def expected_size(info, settings):
 def source_warning(info, settings, profile):
     """Why the result of encoding this video with these settings would be above
     what the phone declares, or None."""
-    if not settings.get("check_playback", True):
+    if not settings.get("check_playback", True) or is_photo(info):
         return None
     w, h = expected_size(info, settings)
     return playback.warning(profile, TARGETS[settings["target"]]["codec"], w, h,
@@ -1984,7 +2576,7 @@ def playback_warning(job, it):
     """Why this encoded result is above what the phone declares, or None. A
     warning only: the file is correct, some apps just will not show it."""
     o = it.get("out_info")
-    if not o or not job.settings.get("check_playback", True):
+    if not o or not job.settings.get("check_playback", True) or is_photo(it):
         return None
     return playback.warning(playback_profile(job), o.get("vcodec"), o.get("width") or 0,
                             o.get("height") or 0, o.get("fps") or 0,
@@ -2032,7 +2624,7 @@ def apply_decisions(job, mode=None, on_event=None):
     done, errors, freed = 0, [], 0
     for n, (it, act) in enumerate(actions, 1):
         src, staged = job.src_path(it), job.staged_path(it)
-        tgt = TARGETS[job.item_target(it)]
+        tgt = target_info(job.item_target(it))
         tag, ext = tgt["codec"], tgt["ext"]
         on_event({"type": "apply", "rel": it["rel"], "n": n, "of": len(actions), "action": act})
         try:
@@ -2042,7 +2634,10 @@ def apply_decisions(job, mode=None, on_event=None):
                 os.unlink(staged)
                 it.update(applied="kept original", final=src)
             elif act == "keep_both":
-                dest = unique_path(os.path.splitext(src)[0] + f".{tag}{ext}")
+                # A photo's new name differs by its extension already (IMG_1.heic
+                # beside IMG_1.jpg); a video's may not (clip.mp4 -> clip.hevc.mp4).
+                dest = unique_path(os.path.splitext(src)[0]
+                                   + (ext if is_photo(it) else f".{tag}{ext}"))
                 move_file(staged, dest)
                 it.update(applied="kept both", final=dest)
                 freed -= it["out_size"]
@@ -2055,7 +2650,8 @@ def apply_decisions(job, mode=None, on_event=None):
                     move_file(staged, dest)
                 else:
                     if os.path.exists(dest):
-                        dest = unique_path(os.path.splitext(src)[0] + f".{tag}{ext}")
+                        dest = unique_path(os.path.splitext(src)[0]
+                                           + (ext if is_photo(it) else f".{tag}{ext}"))
                     move_file(staged, dest)
                     try:
                         discard(src, mode)

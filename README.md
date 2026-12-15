@@ -587,13 +587,16 @@ both claim `a.mp4`. After Ctrl-C, nothing more is replaced: the GIFs in
 progress are left alone, are not logged, and are redone next run.
 `--parallel 1` gives the old one-at-a-time run, with output as it happens.
 
-## vidshrink — recompress old videos on the PC, with a wizard
+## vidshrink — recompress old videos and photos on the PC, with a wizard
 
 For folders of old camera and phone footage on the PC: Canon MOV, PowerShot
 Motion-JPEG AVI, camcorder MTS/MPG, Xvid/DivX AVI, H.263 3GP, WMV, old H.264.
-Converts to **H.265**, **AV1** (MP4 or WebM) or **VP9 WebM**. Every file is
-staged and reviewed before anything is replaced. The defaults were measured
-on this library; see **[VIDSHRINK_NOTES.md](VIDSHRINK_NOTES.md)**.
+Converts to **H.265**, **AV1** (MP4 or WebM) or **VP9 WebM**. The same batches
+take **JPEG and PNG photos** and turn them into **JPEG XL**, **HEIC** or
+**WebP** ([Photos](#photos-imgshrinkpy)). Every file is staged and reviewed
+before anything is replaced. The defaults were measured on this library; see
+**[VIDSHRINK_NOTES.md](VIDSHRINK_NOTES.md)** and
+**[PHOTO_NOTES.md](PHOTO_NOTES.md)**.
 
 ```bash
 ./vidshrink_gui.py                         # the wizard
@@ -601,13 +604,18 @@ on this library; see **[VIDSHRINK_NOTES.md](VIDSHRINK_NOTES.md)**.
 
 1. **Source**: pick a folder and decide **which files to examine**:
    subfolders or not, which file types (all 28 video extensions by default,
-   or "camera & phone only"), and a size below which files are skipped
-   (default 1 MB). Hidden files and folders, including vidshrink's own
-   `.vidshrink` staging, are always skipped.
-2. **Analyse**: every examined file is opened with ffprobe and counts only if
-   it holds a real video stream, whatever its extension. The page states the
-   criteria and accounts for **every** file:
-   - how many videos were found;
+   or "camera & phone only"; **Photos**: `.jpg .jpeg .jpe .png`, ticked by
+   default), and a size below which files are skipped: videos 1 MB, photos
+   0 (every size: web downloads and screenshots are small). Already modern
+   photos (HEIC, WebP, JPEG XL, AVIF) are not offered. Hidden files and
+   folders, including vidshrink's own `.vidshrink` staging, are always
+   skipped.
+2. **Analyse**: every examined video is opened with ffprobe and counts only if
+   it holds a real video stream, whatever its extension. Photos are read from
+   their headers only: JPEG quality (estimated from the quantisation table),
+   EXIF, rotation, transparency, bit depth, motion photo, depth or Ultra HDR
+   parts. The page states the criteria and accounts for **every** file:
+   - how many videos and photos were found;
    - how many were rejected, and why: not media, no video stream, too short,
      or could not be read;
    - how many were not examined: too small, other type, hidden.
@@ -615,17 +623,25 @@ on this library; see **[VIDSHRINK_NOTES.md](VIDSHRINK_NOTES.md)**.
    Files that fail to read (a busy USB disk or phone mount) are retried once,
    slowly, and are listed with the error if they still fail, never dropped
    silently. That was why results used to vary from run to run.
-3. **Select**: filters on the left decide which videos are **listed**:
-   minimum size, video codecs (HEVC/AV1/VP9 start unticked), file types, and
-   text in the name. A sentence above the table says exactly what is shown,
-   e.g. "Listing 57 of 398 analysed videos: at least 20 MB · codec h264,
-   mjpeg · any file type", and how much is ticked. Every listed video is in
-   the batch unless you untick it; manual unticks survive filter changes.
+3. **Select**: filters on the left decide which files are **listed**:
+   minimum size (videos 20 MB; photos have their own minimum, 0 by
+   default), codecs (HEVC/AV1/VP9 start unticked; photos show as `jpeg` and
+   `png`), file types, and text in the name. A sentence above the table says
+   exactly what is shown, e.g. "Listing 57 of 398 analysed files: videos at
+   least 20 MB, photos any size · codec h264, mjpeg, jpeg · any file type",
+   and how much is ticked. Every listed file is in the batch unless you
+   untick it; manual unticks survive filter changes.
+   - A photo row shows its size as shown (rotation applied), megapixels and
+     JPEG quality ("JPEG q94") where a video shows its bitrate.
+   - Photos that must stay as they are start **unticked**, with the reason
+     in Notes: motion photos (their video would be lost), depth or Live
+     Focus photos, Ultra HDR gain maps, animated PNGs, CMYK JPEGs.
 4. **Format**: H.265 / AV1 (SVT-AV1) / AV1 WebM / VP9 WebM; software or
    hardware encoder (only those that actually work on this machine are
    listed); quality High/Balanced/Small or a custom number; speed; optional
    downscale (**Resolution**, see below); **Retry if saving under … kept
-   only at VMAF ≥** (see step 5); **files at once** (Automatic = 2); **CPU
+   only at VMAF ≥** and **Quality check (VMAF)** (see step 5); **files at
+   once** (Automatic = 2); **CPU
    threads**: how many logical CPUs the whole batch may use (Automatic = all
    but two, 14 of 16 here), at low priority, so the computer stays usable
    during a long batch.
@@ -634,7 +650,11 @@ on this library; see **[VIDSHRINK_NOTES.md](VIDSHRINK_NOTES.md)**.
      batch carries over. Going back and forth while setting up the same batch
      keeps what you picked.
    - **Resolution** limits the **short side**: 1080p means 1920×1080
-     landscape and 1080×1920 portrait. Nothing is ever downscaled without
+     landscape and 1080×1920 portrait. Sizes are the picture **as shown**:
+     rotation applied, and non-square pixels (PAL 16:9 DVDs, anamorphic
+     footage) counted at their shown width. A 720×576 16:9 DVD frame is
+     1024×576 on screen, so "480p" gives 600×480 stored, 853×480 shown.
+     Nothing is ever downscaled without
      asking. A red line names the files that would be, and creating the
      batch asks for confirmation with every file's old and new size. Saving
      a changed format, or resuming a batch nobody agreed for (an older or CLI
@@ -646,12 +666,75 @@ on this library; see **[VIDSHRINK_NOTES.md](VIDSHRINK_NOTES.md)**.
      [Will the phone play it?](#will-the-phone-play-it). An orange line says
      how many, with an example. **Hold back videos the phone's Gallery could
      not play** turns this off.
+   - **Photos** (shown when the batch has photos; the video settings hide
+     when it has none):
+     - **JPEG photos become** / **PNG images become**: HEIC, WebP or JPEG
+       XL, lossy or lossless, or "leave as they are". A new batch starts
+       from the last choice for its kind, else:
+
+       | batch | JPEG | PNG |
+       |---|---|---|
+       | phone | **HEIC** (lossy, searched) | **WebP, lossless** |
+       | computer | **JPEG XL, lossless repack** (byte-exact, ~20% smaller) | **JPEG XL, lossless** |
+
+       A format this computer cannot write is greyed out, with what to
+       install in its tooltip.
+     - **Quality (lossy)**: High / Balanced / Small: how close to its
+       original each photo must stay, judged by the ticked checks below. For
+       brightness that is SSIM 0.985 / 0.970 / 0.955, about JPEG q95 / q90 /
+       q80. **Custom…** is one encoder quality for every photo, no search
+       (the scores are still measured and shown). Greyed out when both
+       choices are lossless.
+     - **Checks (lossy)**: how a result is judged, in the quality search and
+       in the final check. A photo must pass every ticked check. The
+       default is Brightness + Texture.
+
+       | check | what it catches | floors High / Balanced / Small | cost |
+       |---|---|---|---|
+       | **Brightness** | structure, blockiness: SSIM on luma, the phone app's check | 0.985 / 0.970 / 0.955; with Texture ticked, a safety net one tier lower: 0.970 / 0.955 / 0.940 | ~30 ms a trial |
+       | **Texture (fine detail)** | smoothing of grass, hair, fabric, skin: the share of fine texture kept, overall and in the worst tenth of areas; the final check measures the whole photo | 98% / 96% / 93% kept, worst areas 94% / 88% / 84% | ~70 ms a trial, ~1 s for a whole 12 MP photo |
+       | **Colour** | bleeding at edges, blotches, shifted colours: CIEDE2000 in the worst 1% of pixels | ΔE ≤ 4 / 5 / 6.5 | ~0.1 s a trial |
+       | **ssimulacra2** | everything, perceptually (the JPEG XL authors' score, 0–100; needs `libjxl-devtools`) | 90 / 85 / 78 | ~0.4 s a trial |
+
+       The texture floors come from your eye at 1:1 on a detailed camera
+       photo (mesh fabric) encoded as WebP at known qualities: q78 and q81
+       "small loss", q84 to q90 "looks great". Balanced sits between q81
+       and q84, Small lets q78 through, High keeps a margin. Brightness SSIM
+       is stricter than the eye on fine texture (that photo's perfect q84
+       scored 0.964, under Balanced's 0.970), so with Texture ticked it only
+       acts as a safety net, one tier lower. **The floors still rest on one
+       photo**: `./imgshrink.py calibrate DIR` measures where they land on
+       your own photos and prints numbers only. Extra checks can make files bigger:
+       on a wallpaper photo, WebP Balanced went from q84 (462 KB) with
+       brightness alone to q87 (553 KB) with texture, and q95 (974 KB) with
+       ssimulacra2.
+     - **Keep only if smaller by** (15%; lossless results need 5%).
+     - **Photos at once**: Automatic = one per CPU thread of the budget,
+       fewer if memory is short.
+     - In a phone batch, an orange line warns when photos would become JPEG
+       XL: **Samsung Gallery cannot show `.jxl`** (tested), so they would
+       vanish from the Gallery once sent back.
 5. **Encode**: progress per file and per batch, with ETA. Two files encode
    at once by default: about 1.4-1.5x faster on a whole batch, on the CPU,
    the Intel GPU and NVENC (numbers in VIDSHRINK_NOTES.md).
-   - **Measure quality (VMAF)** can be switched on or off while the batch
-     runs. It applies from the next file to finish encoding. Off is faster
-     and lighter on memory, but those files show no score in Review.
+   - **Photos go first**, many at once (worker processes; one line shows
+     the latest step, e.g. "finding the quality · trial 3 (q84)"), then the
+     videos. Each photo's log line gives its saving and its scores
+     ("SSIM 0.971 · texture 96%") or "identical pixels". A photo that must stay as it is, or whose result
+     saved too little, is **left as it is**, with the reason: nothing is
+     staged for it. Pause and Stop act on photo workers too (Stop kills the
+     photos in progress; they start over next time). A batch's file is
+     saved at most once a second during the photo stage, so a crash can
+     redo up to a second's worth of photos.
+   - **Quality check (VMAF)** has three modes, also switchable while the
+     batch runs (from the next file):
+     - **Every file** (default): each result is scored against its original,
+       and Review shows every score.
+     - **Only when retrying**: only the stronger re-encodes of files that
+       saved too little are scored, to decide whether they stay. Most files
+       are never scored, so a batch finishes much sooner (VMAF can take as
+       long as the encode); Review shows "–" for them.
+     - **Off**: nothing is scored, and there are no stronger re-encodes.
    - **Pause** freezes every running ffmpeg instantly.
    - **Stop**, or closing the app, keeps every finished file; only the files
      in progress start over.
@@ -664,9 +747,9 @@ on this library; see **[VIDSHRINK_NOTES.md](VIDSHRINK_NOTES.md)**.
      as it happens, and the file's review notes list every attempt with its
      size and score, e.g. "q28 would have saved 58% but VMAF 84.2, under 90:
      kept the sharper q25".
-   - With **Measure quality** off, nothing could check the picture, so files
-     are never retried: the **Retry if saving under** row greys out, and a
-     file that saved little says why in its notes.
+   - With the quality check **Off**, nothing could check the picture, so
+     files are never retried: the **Retry if saving under** row greys out,
+     and a file that saved little says why in its notes.
    - Noisy footage (camcorder AVCHD, low light) can score under 90 at any
      setting, because VMAF counts the noise an encoder smooths away as
      damage. Its retries are then always turned down. For such a batch,
@@ -679,7 +762,10 @@ on this library; see **[VIDSHRINK_NOTES.md](VIDSHRINK_NOTES.md)**.
      remembers its own format, so a batch can end up part `.mp4`, part
      `.webm`) or are encoded again; you choose when saving.
 6. **Review**: original vs new, side by side.
-   - Table: size, saving, VMAF, codec. In the Codec column, ↓ marks a
+   - Table: size, saving, quality (VMAF for videos; for photos SSIM plus
+     the batch's other checks, e.g. "SSIM 0.971 · texture 96% · ΔE 2.1", or
+     "exact" for lossless), codec. A photo's notes list every score and
+     each trial of its quality search (✓ passed, ✗ failed). In the Codec column, ↓ marks a
      downscaled result. ⚠ marks one some phone apps may not play, which
      happens only with that check turned off or for results made before it.
      The notes under the previews say why, and the summary and Apply's
@@ -687,6 +773,10 @@ on this library; see **[VIDSHRINK_NOTES.md](VIDSHRINK_NOTES.md)**.
      retries, with what each saved and scored.
    - Frame previews at any position, zoomable to 100–400% on the centre to
      compare detail. **Play** opens either file in your player.
+   - A photo is shown whole, upright, both sides decoded the way a viewer
+     shows them (HEIC and JPEG XL included); the zoom works the same. The
+     notes list the quality search's trials (on 16 tiles of the photo).
+     **Open** opens either file in the system's viewer.
    - Decide per file, or for a selection (keys `O`/`S`/`B`/`U`):
      **keep original**, **keep smaller**, **keep both**.
    - **Apply** shows a summary, then does it. Replaced originals go to the
@@ -700,6 +790,8 @@ What "apply" does on disk:
 | keep smaller | whichever is smaller, decided at apply time |
 | keep new (via keep smaller) | `clip.mp4` replaces `clip.AVI` in the same folder; the AVI goes to the recycle bin |
 | keep both | new file saved beside it as `clip.hevc.mp4` |
+| photo, keep new | `IMG_1.heic` replaces `IMG_1.jpg`, file date kept |
+| photo, keep both | `IMG_1.heic` beside `IMG_1.jpg` |
 
 Until then, encoded files wait in a hidden `.vidshrink/<batch>/` folder inside
 the source folder: same drive, so the final move is instant. If the recycle
@@ -712,6 +804,18 @@ else mtime), file mtime, Canon vendor metadata and timecode, every audio track
 deinterlaced; full-range camera video is converted to TV range properly
 (ffmpeg 8 does not do it by itself).
 
+**Cameras.**
+
+| camera | what is done |
+|---|---|
+| **GoPro** (`GX…`/`GH…`/`GOPR….MP4`) | The **telemetry track** (GPMF: GPS, accelerometer, gyro, used by GoPro Player's horizon levelling and GPS overlays) is copied as is into MP4 outputs, and the output is checked to have the same telemetry packets. WebM cannot hold it: the Format page warns, and the note says "telemetry not carried". Should the MP4 muxer ever refuse the track, the file is encoded again without it and the note says "telemetry NOT carried". The timecode is rebuilt. The `.LRV` low-res previews and `.THM` thumbnails beside the clips are not videos to vidshrink and are never touched; `.360` spherical files are not listed either. |
+| **Canon MOV** (EOS, e.g. 6D) | Vendor atoms, CNDB trailer, timecode, LPCM → AAC, full range → TV range. |
+| **Canon PowerShot AVI / MOV** | Motion-JPEG, decoded on the CPU. Their capture date comes from exiftool, and when the movie has none, from the **`.THM`** file beside it (`MVI_1234.THM`, a small JPEG with the date in its EXIF). The `.THM` itself stays where it is. |
+
+Every output is also checked to keep the picture's **shape as shown**: a lost
+pixel aspect ratio would turn a portrait or 16:9 anamorphic clip into a
+stretched one that passes every other check, so such a result fails.
+
 The same batches are scriptable, and are shared with the GUI:
 
 ```bash
@@ -720,8 +824,16 @@ The same batches are scriptable, and are shared with the GUI:
 ./vidshrink.py new ~/Videos/Canon --min-size 50M --target av1 --run
 ./vidshrink.py new ~/Videos/4K --max-height 1080 --yes   # short side to 1080; lists the files, asks unless --yes
 ./vidshrink.py new ~/Videos/AVCHD --retry-vmaf 85       # accept retries down to VMAF 85 (default 90)
-./vidshrink.py new ~/Videos/Old --retries 0             # never retry (--no-vmaf: no retries either)
+./vidshrink.py new ~/Videos/Old --retries 0             # never retry (--vmaf off: no retries either)
+./vidshrink.py new ~/Videos/Big --vmaf retries          # score only the stronger re-encodes: much faster
 ./vidshrink.py new ~/Videos/S22 --target av1 --no-playback-check   # encode 2400×1080 as AV1 anyway
+./vidshrink.py scan ~/Pictures --types photos --list     # photos: JPEG quality, rotation, what stays
+./vidshrink.py new ~/Pictures --types photos            # JPEG -> lossless JPEG XL, PNG -> lossless JPEG XL
+./vidshrink.py new ~/phone/Camera --photo-jpeg heic --photo-png webp-lossless   # phone-friendly
+./vidshrink.py new ~/Pictures --photo-jpeg webp --photo-quality high            # lossy, SSIM 0.985, texture 98%
+./vidshrink.py new ~/Pictures --photo-jpeg heic --photo-check luma+texture+color  # judge colour too
+./imgshrink.py calibrate ~/Pictures/Sample --limit 20   # where the checks land on your photos
+./vidshrink.py new ~/Pictures --photo-jpeg webp --photo-q 85                    # one fixed quality
 ./vidshrink.py list
 ./vidshrink.py run <batch>                              # resume; Ctrl-C stops cleanly
 ./vidshrink.py run <batch> --parallel 1                 # one file at a time this run
@@ -732,6 +844,11 @@ The same batches are scriptable, and are shared with the GUI:
 ./vidshrink.py review <batch> --all keep-smaller
 ./vidshrink.py apply <batch>                            # --delete to skip the recycle bin
 ```
+
+`new` takes videos and photos unless `--types videos` or `--types photos`;
+`--min-size` is for videos, `--photo-min-size` (default 0) for photos. Photos
+that must stay as they are (motion photos...) are left out of the batch.
+`encoders` also says which photo formats work here.
 
 A downscale is listed file by file and needs a "y", or `--yes`, both in `new`
 and in `run` for a batch nobody agreed for. Without a terminal it refuses.
@@ -749,7 +866,118 @@ show AV1 as a black screen. H.265 plays nearly everywhere. Windows' own player n
 "HEVC Video Extensions" from the Store, and VLC doesn't. QuickSync H.265 is
 5–10× faster than software for 0–10% more size. VP9 came last on every count.
 
-### Videos on an Android phone (adb)
+### History database: what was already done
+
+Every batch is also recorded in a SQLite database beside the batches folder:
+`~/.local/share/vidshrink/vidshrink.db`, or `%APPDATA%\vidshrink\vidshrink.db`
+on Windows. `ledger.py` uses Python's standard library only. Live batches still
+keep their own JSON files; the database is the history and the index beside
+them.
+
+It records:
+- **every batch:** name, source folder, phone, settings, state, counts, and
+  bytes in, out and saved. A deleted batch keeps its history.
+- **every file:** the source, the result (status, size, the quality with what
+  measured it: VMAF for videos, SSIM or "exact" for photos; for photos also
+  every check's score, in `files.scores`), the decision,
+  what Apply did, the notes, the time spent, and the error for failures.
+- **what is already handled:**
+  - the results vidshrink wrote;
+  - the originals you chose to keep after a review;
+  - files sent back to the phone.
+
+  They are recognised by path, size and date, or by content when they were
+  moved or renamed: size plus SHA-1 of the first and last 64 KiB.
+
+**Already handled files are hidden.**
+- The Analyse page counts them.
+- Select hides them, and **Show N file(s) already handled** lists them again
+  (their Notes column says why).
+- From the CLI, `new --include-handled` takes them.
+
+A database error never stops an encode or an Apply: it is reported once and
+the batch goes on. Batches made before the database existed are imported the
+first time the batch list is read.
+
+Statistics queries exist (`ledger.stats()` by batch, month, kind, target or
+status; `ledger.totals()`; `ledger.failures()`). The Statistics dialog and a
+`vidshrink.py stats` command are not built yet.
+
+### Photos (imgshrink.py)
+
+JPEG and PNG photos to **JPEG XL**, **WebP** or **HEIC**, checked the way the
+phone app (GIF Shrink) checks them:
+- each photo's quality is searched on 16 full-resolution tiles, as low as
+  it can go while passing the ticked checks: brightness (SSIM, the app's),
+  texture (fine detail kept, measured on the whole photo at the end),
+  colour (CIEDE2000) and ssimulacra2; Small, Balanced or High;
+- JPEG → JPEG XL can be a lossless repack, proven by rebuilding the JPEG
+  byte for byte;
+- the date, location and camera are carried over, and the pixels are
+  written upright;
+- motion photos, depth or Live Focus photos, Ultra HDR photos and animated
+  PNGs are left alone;
+- a result is kept only if it is at least 15% smaller.
+
+Details and measurements: **[PHOTO_NOTES.md](PHOTO_NOTES.md)**.
+
+The wizard and `vidshrink.py` batches take photos (see above); `imgshrink.py`
+also works on its own, one photo at a time or as a benchmark.
+
+Limitations:
+- Sources are JPEG and PNG only. RAW files (CR2, DNG), HEIC, WebP, AVIF and
+  JPEG XL are not offered.
+- HEIC has no transparency here: a PNG with transparency is filled with
+  white and flagged. HEIC has no lossless mode here either.
+- WebP holds 8 bits per channel, so a 16-bit PNG is left as it is for WebP
+  (lossless JPEG XL keeps it).
+- HEIC is the slowest: about 8 photos a minute at 12 MP on this laptop, so
+  roughly 20 hours for 10,000 photos (x265's "slow" preset, libheif's
+  default). The "medium" preset is 1.65x faster for files 4% bigger
+  (`IMGSHRINK_HEIC_PRESET=medium`); see PHOTO_NOTES.md. The JPEG XL repack is
+  the fastest by far.
+- Photos are never resized; the video Resolution setting does not apply.
+- **The floors of the texture, colour and ssimulacra2 checks are provisional.**
+  They were measured on 27 KDE wallpapers and synthetic photos, not on real
+  camera photos (`imgshrink.py calibrate` is there to check them on yours).
+  WebP and HEIC store colour at half resolution: Brightness and Texture do
+  not see colour detail at all, Colour sees bleeding and shifts but not
+  colour sharpness as such.
+- **Texture counts coding artefacts as texture**, as in the phone app: a
+  blocky or ringing result can score above 100%. Brightness (ticked by
+  default) catches those; unticking it leaves texture alone to judge.
+- **ssimulacra2 is strict with WebP**: on a wallpaper photo WebP needed q95
+  to reach 85 (Balanced), twice the size brightness alone picked.
+- Photos with an ICC colour profile (Display P3...) are compared as if they
+  were sRGB, on both sides: the same mistake twice, so differences still
+  show, but colour differences are not exact for them.
+
+```bash
+./imgshrink.py tools                                  # which formats work here
+./imgshrink.py inspect IMG_1234.jpg                   # quality estimate, what it holds
+./imgshrink.py one IMG_1234.jpg out.webp --target webp --tier balanced
+./imgshrink.py one IMG_1234.jpg out.jxl --target jxl --lossless   # byte-exact repack
+./imgshrink.py bench ~/Pictures/sample --target webp --search 8   # best photos at once
+./imgshrink.py one IMG_1234.jpg out.heic --target heic --check luma+texture+color
+./imgshrink.py calibrate ~/Pictures/sample --limit 20 --check luma+texture   # numbers only
+```
+
+**How many photos at once** (12 MP, this laptop): one per CPU thread of the
+budget, as few as memory allows. For every format, more photos with fewer
+threads each did better than fewer photos with more threads.
+
+| format | best measured | photos / min | memory per photo |
+|---|---|---|---|
+| WebP, Balanced | 14 at once | 90 | ~300 MB |
+| JPEG XL repack (lossless) | 14 at once | 340 | ~360 MB |
+| JPEG XL lossy, Balanced | 7 at once (14 did not fit) | 22 | ~620 MB |
+| HEIC, Balanced | 7 at once (14 did not fit) | 8 | ~450 MB |
+
+The automatic count stays within 60% of the free memory, for the heaviest
+format the batch writes: with 6 GB free, that is 8 HEIC or 5 JPEG XL photos
+at once. Full tables: PHOTO_NOTES.md.
+
+### Videos and photos on an Android phone (adb)
 
 On the **Source** page, pick **Phone over USB (adb)** instead of a folder.
 Then choose the phone, a folder on it (common ones like Camera, Movies,
@@ -757,14 +985,17 @@ Download and WhatsApp Video are offered, or use **Browse…**), and where the
 local copy goes (default `~/Videos/vidshrink-phone/<model>-<serial>/…`).
 After that the wizard runs as usual:
 
-- **Analyse** first copies the folder's videos to the PC (`adb pull`, dates
-  kept), then analyses the copy. The copy is resumable. Running it again only
+- **Analyse** first copies the folder's videos and photos (the file types
+  ticked on the Source page) to the PC (`adb pull`, dates kept), then
+  analyses the copy. The copy is resumable. Running it again only
   fetches videos that are new or changed on the phone, and drops local copies
   of videos you deleted on the phone. About 33 MB/s over USB 2, so roughly 5
   minutes for 9 GB.
 - **Apply** applies the decisions to the copy, then sends the results back:
   - a replaced video is overwritten on the phone, and `X.MOV` becomes `X.mp4`
-    with the `.MOV` deleted;
+    with the `.MOV` deleted; a photo likewise: `IMG_1.jpg` becomes
+    `IMG_1.heic` (a photo is checked to really be what its extension says
+    before it is sent);
   - "keep both" adds the new file beside the original;
   - the file date is carried over, and Android re-indexes each file so the
     Gallery shows the new size.
@@ -809,7 +1040,8 @@ To prepare the phone:
 
 For a phone that keeps its videos, prefer **H.265**: phones decode it in
 hardware. A Galaxy A34, for example, decodes HEVC in hardware but plays AV1
-only in software (dav1d).
+only in software (dav1d). For its photos, prefer **HEIC** or **WebP**:
+Samsung Gallery cannot show JPEG XL.
 
 #### Will the phone play it?
 
@@ -888,7 +1120,17 @@ Mounting the phone over MTP doesn't work well for this; see
 
   If ffmpeg isn't on `PATH`, the wizard asks for its folder and remembers it,
   or set `VIDSHRINK_FFMPEG_DIR`.
-- exiftool is optional: it only improves capture dates for AVCHD and AVI.
+- Photos (`imgshrink.py`) need numpy, Pillow and exiftool. JPEG XL also needs
+  `cjxl`/`djxl`, and HEIC needs `pillow-heif`:
+
+  ```bash
+  sudo dnf install python3-numpy python3-pillow perl-Image-ExifTool libjxl-utils
+  pip install --user pillow-heif
+  ```
+
+  `imgshrink.py tools` says what is missing.
+- exiftool is optional for videos: it only improves capture dates for AVCHD
+  and AVI (and reads a Canon `.THM` beside the movie).
   psutil and send2trash are optional too. Without psutil, pause falls back to
   OS signals. Without send2trash, the GUI uses Qt's recycle bin, while the CLI
   says up front that it will delete permanently.
@@ -905,6 +1147,9 @@ Mounting the phone over MTP doesn't work well for this; see
 - `vidshrink_core.py` — probing, encoder detection, batch jobs, runner, apply logic (no GUI code)
 - `playback.py` — will a phone play it: parses the decoder list Android declares (`dumpsys media.player`) and checks a size and frame rate against it, the way apps do
 - `cpulimit.py` — the CPU budget shared by all the tools: all-but-two logical CPUs at low priority for every ffmpeg
+- `imgshrink.py` — photos to JPEG XL / WebP / HEIC: the phone app's inspector, SSIM quality search and gates, ported, plus the texture, colour and ssimulacra2 checks; the worker processes vidshrink's batches use, Review's previews, the "photos at once" benchmark and `calibrate`
+- `ledger.py` — the SQLite history: batches, files, results, what is already handled, statistics queries
+- `PHOTO_NOTES.md` — the photo pipeline: port parity, tests, parallelism measurements
 - `phonesync.py` — phone folder ⇄ local copy over adb (pull, push back, re-index, track local copies); used by the wizard's phone mode, or standalone
 - `gif2video.py` — GIF → video converter, local or directly on the phone over adb
 - `recompress.py` — CLI and pipeline

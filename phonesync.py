@@ -40,6 +40,11 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from vidshrink_core import VIDEO_EXTS, NO_WINDOW, IS_WINDOWS  # noqa: E402
+import imgshrink  # noqa: E402
+
+# What a phone copy holds: videos, the JPEG and PNG photos vidshrink takes,
+# and what it turns photos into (IMG_1.jpg -> IMG_1.heic is a rename on push).
+MEDIA_EXTS = VIDEO_EXTS + imgshrink.IMAGE_EXTS + imgshrink.OUTPUT_EXTS
 
 MANIFEST = ".phonesync.json"
 # Never fill the phone: MediaProvider and the camera misbehave near 0 bytes free.
@@ -70,6 +75,10 @@ def sh(*words):
 
 def is_video(name):
     return os.path.splitext(name)[1].lower() in VIDEO_EXTS
+
+
+def is_media(name):
+    return os.path.splitext(name)[1].lower() in MEDIA_EXTS
 
 
 # ---------------------------------------------------------------- adb
@@ -186,9 +195,10 @@ class Phone:
         script = "; ".join(f"[ -d {sh(c)} ] && echo {sh(c)}" for c in cands) + "; true"
         return [ln for ln in self.shell(script).splitlines() if ln]
 
-    def list_videos(self, root, recursive):
-        """{rel: (size, mtime)} for the videos under root (rel uses '/'), hidden
-        folders skipped (.thumbnails, .trashed-*, .pending-*: Android's own)."""
+    def list_media(self, root, recursive):
+        """{rel: (size, mtime)} for the videos and photos under root (rel uses
+        '/'), hidden folders skipped (.thumbnails, .trashed-*, .pending-*:
+        Android's own)."""
         depth = "" if recursive else "-maxdepth 1"
         out = self.shell(f"find -H {sh(root)} {depth} -type f -exec stat -c '%s %Y %n' {{}} + "
                          "2>/dev/null; true", timeout=600)
@@ -199,10 +209,12 @@ class Phone:
             if len(parts) != 3 or not parts[0].isdigit() or not parts[2].startswith(prefix):
                 continue
             rel = parts[2][len(prefix):]
-            if any(c.startswith(".") for c in rel.split("/")) or not is_video(rel):
+            if any(c.startswith(".") for c in rel.split("/")) or not is_media(rel):
                 continue
             found[rel] = (int(parts[0]), int(parts[1]))
         return found
+
+    list_videos = list_media          # the name before photos came in
 
 
 def normalize_remote(path):
@@ -384,7 +396,7 @@ def list_copies(bases=()):
                "remote_root": e.get("remote_root", ""), "base": e.get("base"),
                "created": e.get("created", ""), "damaged": damaged, "busy": p in _BUSY}
         if damaged:
-            row.update(videos=len(local_videos(p)), video_bytes=0, bytes=_tree_bytes(p),
+            row.update(videos=len(local_media(p)), video_bytes=0, bytes=_tree_bytes(p),
                        pending=0, pending_gain=0, files=0, sent=0)
         else:
             row.update(copy_info(p, man))
@@ -427,7 +439,7 @@ def _pull(phone, remote_root, local, exts, min_size, recursive, on_event, cancel
     want = {e.lower() for e in exts} if exts else None
 
     on_event({"type": "list", "root": root})
-    found = phone.list_videos(root, recursive)
+    found = phone.list_media(root, recursive)
     res = {"found": len(found), "pulled": 0, "bytes": 0, "skipped": 0, "done_before": 0,
            "removed": 0, "conflicts": [], "errors": [], "cancelled": False}
 
@@ -519,12 +531,12 @@ def _pull(phone, remote_root, local, exts, min_size, recursive, on_event, cancel
 
 # ---------------------------------------------------------------- push
 
-def local_videos(local):
+def local_media(local):
     out = set()
     for d, dirs, names in os.walk(local):
         dirs[:] = [x for x in dirs if not x.startswith(".")]   # .vidshrink staging
         for n in names:
-            if not n.startswith(".") and is_video(n):
+            if not n.startswith(".") and is_media(n):
                 out.add(os.path.relpath(os.path.join(d, n), local).replace(os.sep, "/"))
     return out
 
@@ -541,7 +553,7 @@ def plan(local, man=None):
     if not man:
         return []
     files = man["files"]
-    fresh = sorted(local_videos(local) - set(files))
+    fresh = sorted(local_media(local) - set(files))
     by_stem = {}
     for r in fresh:
         by_stem.setdefault((os.path.dirname(r), os.path.splitext(os.path.basename(r))[0].lower()),
@@ -617,8 +629,8 @@ def remove_mirror(local, base=None):
 
 
 def local_bytes(local):
-    """(files, bytes) of the videos still held locally."""
-    vids = local_videos(local)
+    """(files, bytes) of the videos and photos still held locally."""
+    vids = local_media(local)
     return len(vids), sum(os.path.getsize(_local(local, r)) for r in vids)
 
 
@@ -637,7 +649,12 @@ def pending(local):
 
 def check_playable(path):
     """vidshrink verified it already; this only refuses to upload something that
-    no longer opens (truncated by a crash, a stray non-video)."""
+    no longer opens (truncated by a crash, a stray non-video). A photo: its
+    first bytes must match its extension (imgshrink.sniff)."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in imgshrink.IMAGE_EXTS + imgshrink.OUTPUT_EXTS:
+        want = {".jpg": "jpeg", ".jpeg": "jpeg", ".jpe": "jpeg"}.get(ext, ext[1:])
+        return os.path.getsize(path) > 0 and imgshrink.sniff(path) == want
     from vidshrink_core import tool
     r = subprocess.run([tool("ffprobe"), "-v", "error", "-select_streams", "v:0", "-show_entries",
                         "stream=codec_name:format=duration", "-of", "json", path],
@@ -729,7 +746,7 @@ def _push(local, on_event, cancel, serial):
                 res["errors"].append((new, f"{dest} already exists on the phone"))
                 continue
             if not check_playable(lp):
-                res["errors"].append((new, "does not open as a video here; not sent"))
+                res["errors"].append((new, "does not open here (damaged?); not sent"))
                 continue
             free = phone.free(root)
             # A replacement needs room for the new copy before the old one goes.
@@ -788,7 +805,7 @@ def _cli_pull(a):
     local = os.path.abspath(os.path.expanduser(a.local))
     if a.dry_run:
         root = normalize_remote(a.remote)
-        found = phone.list_videos(root, a.recursive)
+        found = phone.list_media(root, a.recursive)
         man = load_manifest(local) or {"files": {}}
         todo = [(r, s) for r, (s, t) in sorted(found.items())
                 if s >= a.min_mb * 1048576
