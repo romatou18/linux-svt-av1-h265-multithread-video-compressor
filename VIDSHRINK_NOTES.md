@@ -995,3 +995,68 @@ once per file.
 **Rule kept from here on:** work done per file never rewrites the whole batch
 or walks the whole table. Changes are gathered and written as a batch, at most
 once a second, and flushed at the end.
+
+## Batches live in SQLite (version 0.2, 2026-12-15)
+
+**Why.** A batch was one JSON file, rewritten whole at each save:
+- 9 MB for 8,700 photos;
+- 0.7–1.9 s a save in v0.1, 120 ms after the photo-dispatch fix;
+- and growing with the batch.
+
+The history database (`ledger.py`, SQLite in WAL mode, shared by the wizard and
+the command line) already held a row per batch and per file. A binary file
+format was measured too (pickle 81 ms, marshal 43 ms for the same batch), but
+it would still rewrite everything each time. RAM (tmpfs) was not faster than
+the NVMe disk (9 ms against 4.5 ms for 9 MB), and it would lose resumability at
+reboot.
+
+**Design.**
+- **Where a batch is kept.** `batches.record` holds a batch's data without its
+  files. `files.record` holds each file exactly as `job.items` has it, and
+  `files.position` keeps their order.
+- **The history columns** (status, sizes, quality, decision…) are written from
+  the same item, in the same transaction (`ledger.write_batch`).
+- **What a save writes.** `Job.save(only_changed=True)` writes only the files
+  marked changed (`Job.mark_changed`, called by `Runner._set` and Apply), plus
+  the batch row. `Job.save()` compares every file with what was last written or
+  read, for code that changes items directly (the wizard's decisions).
+- **When the photo stage saves.** Its saves are still coalesced in the
+  background (`save_soon`, at most once a second), since the batch row adds up
+  every file.
+- **Reading.** `ledger.load_batch` reads a batch and its files in one read
+  transaction. `Job.find` matches ids and names on the batch rows and reads
+  only the batch found.
+- **Errors.** Saving or reading a batch raises on a database error, and a
+  failed save keeps its changes for the next one. The history extras (the
+  handled index, statistics) stay best-effort.
+- **Unchanged:** the per-batch lock files (one encoder per batch, across
+  processes), the staging folders, and the phone copies' manifests and list.
+
+**Moving over.**
+- At first start, each `jobs/*.json` not yet in the database is imported, and
+  the file moves to `jobs/imported/` (`ledger.import_json_batches`).
+- The first time a version 2 database is opened, it is copied with SQLite's
+  backup call to `vidshrink.db.before-0.2`, then its tables gain the new
+  columns.
+- `vidshrink.py export <batch> [FILE]` writes a batch out as JSON, and
+  `Job.load(path)` reads such a file.
+- **Rehearsed on copies of the user's real data folder** (counts only printed):
+  - the batch of 6,469 files came back identical, field for field;
+  - the history kept all its rows: 6 batches, 6,610 file rows, 106 handled;
+  - the database's integrity check came back "ok";
+  - the backup has schema 2 and all 6,610 rows.
+
+**Measured** on 8,717 photos:
+
+| | |
+|---|---|
+| create the batch | 0.46 s |
+| read it back | 0.24 s |
+| one file's save, whatever the batch size | 12 ms (the batch row adds up every file) |
+| a photo slot reporting a photo | worst 0.6 ms |
+
+A writer killed mid-batch (SIGKILL) left a whole database with every save made
+before the kill. The batch file of version 0.1 took 120 ms–1.9 s per save, and
+grew with the batch.
+
+**Cost.** Version 0.1 does not see batches made after the switch.

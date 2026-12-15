@@ -13,7 +13,7 @@ vidshrink wizard -- a Qt front end for vidshrink_core.
     6 Review   original vs new, side by side; keep original / smaller / both
 
 Runs on Linux and Windows with PyQt6 (or PySide6) and ffmpeg. Batches are the
-same job files the CLI (vidshrink.py) uses.
+same ones the CLI (vidshrink.py) uses, kept in the database (ledger.py).
 """
 
 import json
@@ -558,7 +558,7 @@ class BatchesPage(Page):
             # so can those of the batches' other applied files (kept originals).
             n, b = ps.drop_synced(path, pres["sent"])
             for j in users:
-                n2, b2 = ReviewPage.drop_local(core.Job.load(j.path))
+                n2, b2 = ReviewPage.drop_local(core.Job.load(j.id))
                 n, b = n + n2, b + b2
             return pres, (n, b)
 
@@ -631,7 +631,7 @@ class BatchesPage(Page):
     def open_selected(self):
         j = self.selected_job()
         if j:
-            self.win.open_job(core.Job.load(j.path))
+            self.win.open_job(core.Job.load(j.id))
 
     def delete_selected(self):
         j = self.selected_job()

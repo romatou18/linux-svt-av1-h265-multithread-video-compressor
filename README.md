@@ -749,9 +749,8 @@ before anything is replaced. The defaults were measured on this library; see
      ("SSIM 0.971 · texture 96%") or "identical pixels". A photo that must stay as it is, or whose result
      saved too little, is **left as it is**, with the reason: nothing is
      staged for it. Pause and Stop act on photo workers too (Stop kills the
-     photos in progress; they start over next time). A batch's file is saved
-     in the background during the photo stage, at most once a second (a very
-     large batch less often: saving takes at most a tenth of the time), so the
+     photos in progress; they start over next time). During the photo stage
+     the batch is saved in the background, at most once a second, so the
      photo workers never wait for the disk and a crash can redo only the last
      moments' photos.
    - **Quality check (VMAF)** has three modes, also switchable while the
@@ -871,6 +870,7 @@ The same batches are scriptable, and are shared with the GUI:
 ./imgshrink.py calibrate ~/Pictures/Sample --limit 20   # where the checks land on your photos
 ./vidshrink.py new ~/Pictures --photo-jpeg webp --photo-q 85                    # one fixed quality
 ./vidshrink.py list
+./vidshrink.py export <batch> batch.json                # the batch as one JSON file
 ./vidshrink.py run <batch>                              # resume; Ctrl-C stops cleanly
 ./vidshrink.py run <batch> --parallel 1                 # one file at a time this run
 ./vidshrink.py run <batch> --threads 8                  # cap CPU use this run (default: all but 2)
@@ -902,13 +902,27 @@ show AV1 as a black screen. H.265 plays nearly everywhere. Windows' own player n
 "HEVC Video Extensions" from the Store, and VLC doesn't. QuickSync H.265 is
 5–10× faster than software for 0–10% more size. VP9 came last on every count.
 
-### History database: what was already done
+### Batches and their history: one database
 
-Every batch is also recorded in a SQLite database beside the batches folder:
-`~/.local/share/vidshrink/vidshrink.db`, or `%APPDATA%\vidshrink\vidshrink.db`
-on Windows. `ledger.py` uses Python's standard library only. Live batches still
-keep their own JSON files; the database is the history and the index beside
-them.
+Batches live in a SQLite database: `~/.local/share/vidshrink/vidshrink.db`, or
+`%APPDATA%\vidshrink\vidshrink.db` on Windows. `ledger.py` uses Python's
+standard library only.
+
+- **A finished file is one row written**, in about a millisecond, whatever the
+  batch's size. A batch used to be one JSON file rewritten whole at each save:
+  9 MB for 8,700 photos.
+- **The batch and its history are the same rows**, written in one transaction,
+  so they cannot disagree. A crash leaves the database whole, as of its last
+  save.
+- **The wizard and the command line share it**, so one can follow a batch the
+  other is running.
+- **Batches made before version 0.2** (JSON files in the `jobs` folder) are
+  imported the first time the app starts. Their files move to `jobs/imported/`
+  and are kept there. Before that first import, the database is copied beside
+  itself as `vidshrink.db.before-0.2`.
+- **`vidshrink.py export <batch> [FILE]`** writes a batch out as one JSON file,
+  to read or keep. `Job.load` reads such a file back.
+- **Older versions (0.1) do not see batches made after the switch.**
 
 It records:
 - **every batch:** name, source folder, phone, settings, state, counts, and
@@ -931,9 +945,9 @@ It records:
   (their Notes column says why).
 - From the CLI, `new --include-handled` takes them.
 
-A database error never stops an encode or an Apply: it is reported once and
-the batch goes on. Batches made before the database existed are imported the
-first time the batch list is read.
+Saving a batch raises on a database error: the batch lives there. The history
+extras (the "already handled" index, statistics) never stop an encode or an
+Apply: their errors are reported once and the batch goes on.
 
 Statistics queries exist (`ledger.stats()` by batch, month, kind, target or
 status; `ledger.totals()`; `ledger.failures()`). The Statistics dialog and a
@@ -1181,8 +1195,9 @@ Mounting the phone over MTP doesn't work well for this; see
   psutil and send2trash are optional too. Without psutil, pause falls back to
   OS signals. Without send2trash, the GUI uses Qt's recycle bin, while the CLI
   says up front that it will delete permanently.
-- Batches are stored in `%APPDATA%\vidshrink\jobs` or
-  `~/.local/share/vidshrink/jobs`.
+- Batches are stored in `%APPDATA%\vidshrink\vidshrink.db` or
+  `~/.local/share/vidshrink/vidshrink.db`. The `jobs` folder beside it holds
+  each running batch's lock file and the imported batch files of version 0.1.
 - Phone mode needs `adb`: Fedora `sudo dnf install android-tools`, Windows
   Android SDK platform-tools. The adb on `PATH` is used, else
   `~/Android/Sdk/platform-tools`.

@@ -14,10 +14,11 @@ replaced.
                                                 or H.265, file by file
     vidshrink.py review JOB                     decide per file
     vidshrink.py apply JOB                      carry out the decisions
-    vidshrink.py list | status JOB | forget JOB | encoders
+    vidshrink.py list | status JOB | export JOB [FILE] | forget JOB | encoders
 
-The GUI wizard (vidshrink_gui.py) drives the same engine and the same job files,
-so a batch started in one can be finished in the other.
+The GUI wizard (vidshrink_gui.py) drives the same engine and the same batches
+(kept in the database, ledger.py), so a batch started in one can be finished in
+the other. export JOB writes one as a JSON file.
 """
 
 import argparse
@@ -416,6 +417,13 @@ def cmd_list(a):
               f"  {j.data['name']}")
 
 
+def cmd_export(a):
+    j = core.Job.find(a.job)
+    path = a.file or f"{j.id}.json"
+    j.export(path)
+    print(f"{j.data['name']}: {len(j.items)} files written to {path}")
+
+
 def cmd_status(a):
     j = core.Job.find(a.job)
     c = j.counts()
@@ -767,6 +775,12 @@ def main():
 
     s = sub.add_parser("list", help="list batches")
     s.set_defaults(fn=cmd_list)
+
+    s = sub.add_parser("export", help="write a batch as one JSON file (batches live in the "
+                                      "history database)")
+    s.add_argument("job", help="batch id, id prefix or name")
+    s.add_argument("file", nargs="?", help="where to write it (default: <batch id>.json here)")
+    s.set_defaults(fn=cmd_export)
 
     s = sub.add_parser("review", help="decide per encoded file")
     s.add_argument("job")

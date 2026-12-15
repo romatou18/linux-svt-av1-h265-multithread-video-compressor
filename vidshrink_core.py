@@ -19,9 +19,10 @@ Lifecycle of one file in a job:
 A file that saves less than min_saving is re-encoded with stronger compression,
 and the stronger encode stands only at VMAF >= retry_vmaf_floor (Runner._encode).
 
-A job is one JSON file, rewritten atomically after every state change, so a
-crash, a Ctrl-C or closing the window loses at most the file in progress --
-which simply restarts on resume.
+A job (batch) lives in the database (ledger.py): a row for the batch and one per
+file, written in a transaction as they change, so a crash, a Ctrl-C or closing
+the window loses at most the files in progress (and, in the photo stage, the
+last second's results) -- which simply restart on resume.
 """
 
 import concurrent.futures
@@ -147,7 +148,9 @@ def parse_size(text):
 
 
 def data_dir():
-    """Where job files live: %APPDATA%\\vidshrink or ~/.local/share/vidshrink."""
+    """The jobs folder: each running batch's lock file, and the batch files of
+    version 0.1 (imported into the database, then kept in jobs/imported/).
+    %APPDATA%\\vidshrink\\jobs or ~/.local/share/vidshrink/jobs."""
     if IS_WINDOWS:
         base = os.environ.get("APPDATA") or os.path.expanduser("~")
     else:
@@ -1645,13 +1648,25 @@ def describe_settings(s, job=None):
     return "; ".join(parts)
 
 
+def import_old_batches():
+    """Batches made before version 0.2 were JSON files in data_dir(): bring
+    them into the database once; their files move to data_dir()/imported/."""
+    global _old_batches_imported
+    if not _old_batches_imported:
+        ledger.import_json_batches(data_dir(), Job.load)
+        _old_batches_imported = True
+
+
+_old_batches_imported = False
+
+
 class Job:
-    """One batch. Persisted as JSON in data_dir(); outputs staged under
+    """One batch. Kept in the database (ledger: a row for the batch, one per
+    file, written as they change); outputs staged under
     <source>/.vidshrink/<id>/ (same filesystem, so 'replace' is a rename)."""
 
     # A batch saved by the photo stage is written at most this often, and its
-    # saves take at most this share of the time (a big batch's file takes longer
-    # to write, so it is written less often).
+    # saves take at most this share of the time (a slow save is spaced more).
     SAVE_EVERY_SECONDS = 1.0
     SAVE_SHARE_AT_MOST = 0.1
 
@@ -1692,10 +1707,6 @@ class Job:
         return self.data["id"]
 
     @property
-    def path(self):
-        return os.path.join(data_dir(), self.id + ".json")
-
-    @property
     def items(self):
         return self.data["items"]
 
@@ -1710,15 +1721,18 @@ class Job:
             self._dirty = True
 
     def save(self, only_changed=False):
-        """Write the batch file and its history rows now. only_changed: the
-        rows of the items marked changed (mark_changed) and no others; else
-        every row is compared (explicit saves change items directly)."""
+        """Write the batch to the database now (ledger.write_batch, one
+        transaction). only_changed: the rows of the items marked changed
+        (mark_changed) and no others; else every item is compared with what
+        was last written (explicit saves change items directly)."""
         with self.lock:
             t0 = time.monotonic()
-            atomic_write_json(self.path, self.data)
             changed, self._changed = self._changed, set()
-            # The history database follows the JSON.
-            ledger.sync(self, only=changed if only_changed else None)
+            try:
+                ledger.write_batch(self, only=changed if only_changed else None)
+            except BaseException:
+                self._changed |= changed           # written next time
+                raise
             self._saved_at = time.monotonic()
             self._save_seconds = self._saved_at - t0
             self._dirty = False
@@ -1726,9 +1740,9 @@ class Job:
     def save_soon(self):
         """Save within about a second, from a background timer: never in the
         caller's thread. A photo batch finishes several files a second; the
-        photo slots must not wait for the disk (a batch of 8,700 photos took
-        1-2 s per save while every slot waited, so the photo workers stood
-        idle half the time). Saves are spaced SAVE_EVERY_SECONDS at least, and
+        photo slots must not wait for the disk (when a batch was a JSON file,
+        8,700 photos took 1-2 s per save while every slot waited, so the photo
+        workers stood idle half the time). Saves are spaced SAVE_EVERY_SECONDS at least, and
         more for a big batch so that they take at most SAVE_SHARE_AT_MOST of
         the time. A crash loses at most that much of results: those files are
         simply encoded again. flush() saves at once."""
@@ -1758,34 +1772,41 @@ class Job:
                 self.save(only_changed=True)
 
     @classmethod
-    def load(cls, jid_or_path):
-        path = jid_or_path if os.path.isfile(jid_or_path) else \
-            os.path.join(data_dir(), jid_or_path + ".json")
-        with open(path, encoding="utf-8") as f:
-            return cls(json.load(f))
+    def load(cls, ref):
+        """A batch by id, from the database; a path to a JSON file (a batch
+        exported, or from before version 0.2) is read as it is."""
+        if os.path.isfile(ref):
+            with open(ref, encoding="utf-8") as f:
+                return cls(json.load(f))
+        import_old_batches()
+        data = ledger.load_batch(ref)
+        if data is None:
+            raise LookupError(f"no batch {ref!r}")
+        return cls(data)
 
     @staticmethod
     def list_all():
-        jobs = []
-        for n in sorted(os.listdir(data_dir()), reverse=True):
-            if n.endswith(".json") and not n.startswith("."):
-                try:
-                    jobs.append(Job.load(os.path.join(data_dir(), n)))
-                except (OSError, ValueError, KeyError):
-                    continue
-        ledger.import_jobs(jobs)           # batches from before the database, once each
-        return jobs
+        """Every batch not deleted, newest first."""
+        import_old_batches()
+        return [Job(ledger.load_batch(i)) for i in ledger.batch_ids()]
 
     @staticmethod
     def find(ref):
-        """By exact id, id prefix, or name."""
-        jobs = Job.list_all()
-        for test in (lambda j: j.id == ref, lambda j: j.id.startswith(ref),
-                     lambda j: j.data["name"] == ref):
-            hits = [j for j in jobs if test(j)]
+        """By exact id, id prefix, or name (matched on the batch rows; only the
+        batch found is read)."""
+        import_old_batches()
+        names = ledger.batch_names()
+        for test in (lambda i, n: i == ref, lambda i, n: i.startswith(ref),
+                     lambda i, n: n == ref):
+            hits = [i for i, n in names if test(i, n)]
             if len(hits) == 1:
-                return hits[0]
+                return Job.load(hits[0])
         raise LookupError(f"no unique job matches {ref!r}")
+
+    def export(self, path):
+        """Write the batch as one JSON file (to read, keep or send it)."""
+        with self.lock:
+            atomic_write_json(path, self.data)
 
     # ---- one encoder per batch, across processes
     #
@@ -1854,7 +1875,8 @@ class Job:
             self.save()
 
     def delete(self):
-        """Forget the job: unapplied staged outputs and the job file go."""
+        """Forget the job: unapplied staged outputs go; it is no longer listed,
+        and its history stays in the database."""
         if self.busy_elsewhere():
             raise JobBusy("stop the running batch before deleting it")
         shutil.rmtree(self.data["staging_root"], ignore_errors=True)
@@ -1864,9 +1886,7 @@ class Job:
                 os.rmdir(parent)
             except OSError:
                 pass
-        if os.path.exists(self.path):
-            os.unlink(self.path)
-        ledger.mark_deleted(self.id)       # its history stays
+        ledger.mark_deleted(self.id)       # no longer listed; its history stays
 
     # ---- paths & stats
     def src_path(self, it):
@@ -2258,7 +2278,7 @@ class Runner:
         return os.path.join(self.job.data["staging_root"], ".scratch")
 
     def _set(self, it, save=True, **kw):
-        """Change an item under the job lock: two workers save the same JSON.
+        """Change an item under the job lock: several workers save the same batch.
         Photos finish several a second: their saves are coalesced and done in
         the background (save_soon), so a photo slot goes straight on to its next
         photo. A video's is written at once (minutes of encoding behind it)."""

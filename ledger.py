@@ -1,13 +1,16 @@
-"""ledger: vidshrink's permanent history, in SQLite (standard library only).
+"""ledger: vidshrink's batches and their history, in SQLite (standard library only).
 
-Live batches keep their crash-safe JSON files (vidshrink_core.Job). This
-database is the history and the index beside them:
+Batches live here (vidshrink_core.Job reads and writes them through this
+module): a finished file is one row written, in about a millisecond, whatever
+the batch's size. Batches made before (JSON files in the jobs folder) are
+imported once and their files moved to jobs/imported/.
 
 - batches: name, source, phone, settings, state, counts, bytes in / out /
-  saved, kept after the batch itself is deleted (deleted_at);
+  saved, and the batch's full record (record: its data without the files);
+  kept after the batch itself is deleted (deleted_at);
 - files: every file of every batch, its source facts, result (status, size,
   quality and how it was measured), the decision, what was applied, notes,
-  time spent;
+  time spent, its full record (record) and its place in the batch (position);
 - handled: what this app has already dealt with, so a rescan or a phone copy
   can leave it out: the results it wrote, the originals the user chose to
   keep, and files pushed back to a phone. Matched by path, size and mtime,
@@ -15,13 +18,16 @@ database is the history and the index beside them:
   so a file that was moved or renamed is still recognised;
 - statistics are queries over these tables (stats()).
 
-Everything goes through Job.save(): the JSON is written, then sync() writes
-the batch row and the rows of the files that changed since the last sync.
+Everything goes through Job.save(): write_batch() writes the batch row and
+the rows of the files that changed, in one transaction. The columns and the
+record of a row are written from the same item at the same time, so the
+batch and its history cannot disagree.
 The database lives beside the jobs folder: ~/.local/share/vidshrink/vidshrink.db
 (Windows: %APPDATA%\\vidshrink\\vidshrink.db).
 
-A database error never stops an encode or an apply: it is reported once on
-stderr (last_error keeps it) and the batch goes on. WAL mode with a 5 s busy
+Writing or reading a batch raises on a database error: the batch lives
+here. The history extras (the handled index, statistics) never stop an encode
+or an apply: their errors are reported once on stderr (last_error keeps it). WAL mode with a 5 s busy
 timeout lets the GUI and a CLI run share it; each thread has its own
 connection.
 """
@@ -33,14 +39,16 @@ import sys
 import threading
 import time
 
-SCHEMA_VERSION = 2          # 2: files.scores (photo checks)
+SCHEMA_VERSION = 3          # 2: files.scores (photo checks); 3: batches live here (record, position)
 BUSY_TIMEOUT_S = 5.0     # how long a write waits for another process's (GUI + CLI at once)
 FP_CHUNK = 64 * 1024
+BACKUP_BEFORE_STORE = ".before-0.2"   # the database's copy taken before batches moved in
 
 _tls = threading.local()
 _lock = threading.Lock()
-_synced = {}              # job id -> {rel: row tuple last written}
-APPLIED = 23              # index of "applied" in a files row tuple (_item_row)
+_schema_checked = set()   # database paths whose tables this process has checked
+_synced = {}              # job id -> {rel: the file's record as last written or read}
+_applied = {}             # job id -> {rel: its "applied" as last written or read}
 _reported = set()
 last_error = None
 _path_override = None     # tests
@@ -61,7 +69,7 @@ CREATE TABLE IF NOT EXISTS batches (
     n_total INTEGER, n_done INTEGER, n_failed INTEGER, n_pending INTEGER,
     n_applied INTEGER, n_skipped INTEGER,
     bytes_in INTEGER, bytes_out INTEGER, bytes_saved INTEGER, bytes_applied_saved INTEGER,
-    secs REAL, updated TEXT, deleted_at TEXT);
+    secs REAL, updated TEXT, deleted_at TEXT, record TEXT);
 CREATE TABLE IF NOT EXISTS files (
     batch_id TEXT NOT NULL, rel TEXT NOT NULL, kind TEXT, src_path TEXT,
     size INTEGER, mtime REAL, codec TEXT, width INTEGER, height INTEGER, duration REAL,
@@ -69,7 +77,7 @@ CREATE TABLE IF NOT EXISTS files (
     status TEXT, target TEXT, out_size INTEGER, metric TEXT, quality REAL, q REAL,
     attempts TEXT, notes TEXT, flags TEXT, error TEXT,
     decision TEXT, applied TEXT, final_path TEXT, secs REAL, updated TEXT,
-    scores TEXT,
+    scores TEXT, record TEXT, position INTEGER,
     PRIMARY KEY (batch_id, rel));
 CREATE INDEX IF NOT EXISTS files_status ON files(status);
 CREATE TABLE IF NOT EXISTS handled (
@@ -107,11 +115,21 @@ def connect():
     c.execute("PRAGMA synchronous=NORMAL")
     c.execute(f"PRAGMA busy_timeout={int(BUSY_TIMEOUT_S * 1000)}")
     with _lock:
+        if path in _schema_checked:            # a new thread's connection: nothing to set up
+            _tls.conn, _tls.path = c, path
+            return c
         c.executescript(SCHEMA)
         cols = {r[1] for r in c.execute("PRAGMA table_info(files)")}
         if "scores" not in cols:                   # a version 1 database
             c.execute("ALTER TABLE files ADD COLUMN scores TEXT")
+        if "record" not in cols:                   # version 2: batches lived in JSON files
+            _backup(c, path + BACKUP_BEFORE_STORE)
+            c.execute("ALTER TABLE files ADD COLUMN record TEXT")
+            c.execute("ALTER TABLE files ADD COLUMN position INTEGER")
+        if "record" not in {r[1] for r in c.execute("PRAGMA table_info(batches)")}:
+            c.execute("ALTER TABLE batches ADD COLUMN record TEXT")
         c.execute("INSERT OR REPLACE INTO meta VALUES ('schema', ?)", (str(SCHEMA_VERSION),))
+        _schema_checked.add(path)
     _tls.conn, _tls.path = c, path
     return c
 
@@ -126,6 +144,18 @@ def safe(fn):
             return None
     wrap.__name__, wrap.__doc__ = fn.__name__, fn.__doc__
     return wrap
+
+
+def _backup(c, to):
+    """A copy of the database as it is (SQLite's backup: whole even while
+    another process uses it), kept beside it; never overwrites an earlier one."""
+    if os.path.exists(to):
+        return
+    dst = sqlite3.connect(to)
+    try:
+        c.backup(dst)
+    finally:
+        dst.close()
 
 
 def now():
@@ -199,42 +229,135 @@ def _batch_row(job):
             applied, secs, now())
 
 
-@safe
-def sync(job, only=None):
-    """Bring the batch row, the changed file rows and the handled rows in line
-    with the job. Called by Job.save(). only: the rels that may have changed
-    (the photo stage saves several times a second; building every row of a
-    batch of 8,700 photos took up to 0.3 s); None compares every item."""
+def write_batch(job, only=None):
+    """Write the batch row and the rows of its files that changed, in one
+    transaction. only: the rels that may have changed (the photo stage saves
+    several times a second); None compares every file with what was last
+    written or read. Raises on a database error: the batch lives here."""
     c = connect()
     seen = _synced.setdefault(job.id, {})
-    items = job.items if only is None or not seen else [it for it in job.items if it["rel"] in only]
-    rows = {it["rel"]: _item_row(job, it) for it in items}
-    changed = [r for rel, r in rows.items() if seen.get(rel) != r]
-    new_applied = [it for it in items if it.get("applied")
-                   and (seen.get(it["rel"]) or (None,) * (APPLIED + 1))[APPLIED] != it["applied"]]
+    applied_seen = _applied.setdefault(job.id, {})
+    items = job.items if only is None else [it for it in job.items if it["rel"] in only]
+    records = {it["rel"]: json.dumps(it) for it in items}
+    changed = [it for it in items if seen.get(it["rel"]) != records[it["rel"]]]
+    position = {it["rel"]: k for k, it in enumerate(job.items)} if changed else {}
     stamp = now()
-    c.execute("BEGIN")
+    batch_row = _batch_row(job) + (json.dumps({k: v for k, v in job.data.items()
+                                               if k != "items"}),)
+    # Files applied since the last save: their "handled" rows, fingerprints
+    # read here, before the write lock is taken.
+    handled = []
+    for it in changed:
+        if it.get("applied") and applied_seen.get(it["rel"]) != it["applied"]:
+            try:
+                handled += _handled_rows(c, job, it, stamp)
+            except OSError as e:           # the handled index is an extra: never fails a save
+                _report(e)
+    # The write lock covers the row writes only.
+    c.execute("BEGIN IMMEDIATE")
     try:
-        c.execute("INSERT OR REPLACE INTO batches (id, name, created, source_root, phone_serial,"
+        c.execute("INSERT INTO batches (id, name, created, source_root, phone_serial,"
                   " phone_model, settings, state, n_total, n_done, n_failed, n_pending,"
                   " n_applied, n_skipped, bytes_in, bytes_out, bytes_saved, bytes_applied_saved,"
-                  " secs, updated, deleted_at) VALUES (" + ",".join("?" * 20) + ", NULL)",
-                  _batch_row(job))
+                  " secs, updated, record) VALUES (" + ",".join("?" * 21) + ")"
+                  " ON CONFLICT(id) DO UPDATE SET name=excluded.name, created=excluded.created,"
+                  " source_root=excluded.source_root, phone_serial=excluded.phone_serial,"
+                  " phone_model=excluded.phone_model, settings=excluded.settings,"
+                  " state=excluded.state, n_total=excluded.n_total, n_done=excluded.n_done,"
+                  " n_failed=excluded.n_failed, n_pending=excluded.n_pending,"
+                  " n_applied=excluded.n_applied, n_skipped=excluded.n_skipped,"
+                  " bytes_in=excluded.bytes_in, bytes_out=excluded.bytes_out,"
+                  " bytes_saved=excluded.bytes_saved,"
+                  " bytes_applied_saved=excluded.bytes_applied_saved, secs=excluded.secs,"
+                  " updated=excluded.updated, record=excluded.record", batch_row)
         c.executemany("INSERT OR REPLACE INTO files (batch_id, rel, kind, src_path, size, mtime,"
                       " codec, width, height, duration, source_class, source_signals, status,"
                       " target, out_size, metric, quality, q, attempts, notes, flags, error,"
-                      " decision, applied, final_path, secs, scores, updated) VALUES ("
-                      + ",".join("?" * 28) + ")", [r + (stamp,) for r in changed])
-        for it in new_applied:
-            _record_applied(c, job, it)
+                      " decision, applied, final_path, secs, scores, updated, record, position)"
+                      " VALUES (" + ",".join("?" * 30) + ")",
+                      [_item_row(job, it) + (stamp, records[it["rel"]], position[it["rel"]])
+                       for it in changed])
+        for row in handled:
+            c.execute("DELETE FROM handled WHERE path = ? AND role = ?", (row[0], row[4]))
+        c.executemany("INSERT INTO handled (path, size, mtime, fp, role, batch_id, rel, at)"
+                      " VALUES (?,?,?,?,?,?,?,?)", handled)
         c.execute("COMMIT")
     except BaseException:
         c.execute("ROLLBACK")
         raise
-    seen.update((r[1], r) for r in changed)
+    for it in changed:
+        seen[it["rel"]] = records[it["rel"]]
+        applied_seen[it["rel"]] = it.get("applied")
 
 
-def _record_applied(c, job, it):
+def load_batch(batch_id):
+    """The batch's data with its files (in order), as written; None if the
+    database has no such batch (or only its history, from before version 3)."""
+    c = connect()
+    c.execute("BEGIN")                   # both reads see the same state of the batch
+    try:
+        row = c.execute("SELECT record FROM batches WHERE id = ? AND record IS NOT NULL",
+                        (batch_id,)).fetchone()
+        rows = c.execute("SELECT rel, record FROM files WHERE batch_id = ?"
+                         " AND record IS NOT NULL ORDER BY position", (batch_id,)).fetchall()
+    finally:
+        c.execute("COMMIT")
+    if row is None:
+        return None
+    data = json.loads(row[0])
+    data["items"] = [json.loads(record) for _, record in rows]
+    # What is in the database now: a later save writes only what this process changes.
+    _synced[batch_id] = {rel: record for rel, record in rows}
+    _applied[batch_id] = {it["rel"]: it.get("applied") for it in data["items"]}
+    return data
+
+
+def batch_ids():
+    """The batches that exist (not deleted), newest first."""
+    return [r[0] for r in batch_names()]
+
+
+def batch_names():
+    """(id, name) of the batches that exist (not deleted), newest first: the
+    batch rows only, without reading their files."""
+    return connect().execute(
+        "SELECT id, name FROM batches WHERE deleted_at IS NULL AND record IS NOT NULL"
+        " ORDER BY id DESC").fetchall()
+
+
+def import_json_batches(jobs_dir, load_json):
+    """Batches made before version 3 lived in JSON files in jobs_dir: write each
+    into the database once, then move its file to jobs_dir/imported/ (kept as
+    a backup, never deleted). load_json(path) gives a Job. A file that cannot
+    be read stays where it is, and is reported."""
+    try:
+        names = sorted(n for n in os.listdir(jobs_dir)
+                       if n.endswith(".json") and not n.startswith("."))
+    except OSError:
+        return 0
+    have = {r[0] for r in connect().execute("SELECT id FROM batches WHERE record IS NOT NULL")}
+    done_dir = os.path.join(jobs_dir, "imported")
+    n = 0
+    for name in names:
+        path = os.path.join(jobs_dir, name)
+        try:
+            job = load_json(path)
+            if job.id not in have:
+                _synced.pop(job.id, None)
+                _applied.pop(job.id, None)
+                write_batch(job)
+                n += 1
+        except (OSError, ValueError, KeyError, sqlite3.Error) as e:
+            _report(e)
+            continue
+        os.makedirs(done_dir, exist_ok=True)
+        os.replace(path, os.path.join(done_dir, name))
+    return n
+
+
+def _handled_rows(c, job, it, stamp):
+    """The "handled" rows an applied file adds: the result it wrote, the original
+    kept. Rows already there for this batch and file are not repeated."""
     src = os.path.join(job.data["source_root"], it["rel"])
     final = it.get("final")
     act = it.get("applied")
@@ -243,24 +366,23 @@ def _record_applied(c, job, it):
         paths.append((final, RESULT))
     if act in ("kept original", "kept both"):
         paths.append((src, KEPT))
+    rows = []
     for path, role in paths:
         if not os.path.isfile(path) or c.execute(
                 "SELECT 1 FROM handled WHERE path = ? AND role = ? AND batch_id = ? AND rel = ?",
                 (path, role, job.id, it["rel"])).fetchone():
             continue
         st = os.stat(path)
-        c.execute("DELETE FROM handled WHERE path = ? AND role = ?", (path, role))
-        c.execute("INSERT INTO handled (path, size, mtime, fp, role, batch_id, rel, at)"
-                  " VALUES (?,?,?,?,?,?,?,?)",
-                  (path, st.st_size, st.st_mtime, fingerprint(path, st.st_size), role,
-                   job.id, it["rel"], now()))
+        rows.append((path, st.st_size, st.st_mtime, fingerprint(path, st.st_size), role,
+                     job.id, it["rel"], stamp))
+    return rows
 
 
-@safe
 def mark_deleted(job_id):
-    """The batch's files were dropped; its history stays."""
+    """The batch was deleted: it is no longer listed; its history stays."""
     connect().execute("UPDATE batches SET deleted_at = ? WHERE id = ?", (now(), job_id))
     _synced.pop(job_id, None)
+    _applied.pop(job_id, None)
 
 
 @safe
@@ -322,21 +444,6 @@ def handled_index():
 @safe
 def _rows(sql, args=()):
     return connect().execute(sql, args).fetchall()
-
-
-# ---------------------------------------------------------------- import
-
-@safe
-def import_jobs(jobs):
-    """Bring batches made before the database existed into it, once each."""
-    c = connect()
-    have = {r[0] for r in c.execute("SELECT id FROM batches")}
-    n = 0
-    for job in jobs:
-        if job.id not in have:
-            sync(job)
-            n += 1
-    return n
 
 
 # ---------------------------------------------------------------- statistics
