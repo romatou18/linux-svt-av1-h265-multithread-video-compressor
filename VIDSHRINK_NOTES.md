@@ -939,3 +939,59 @@ growing with the batch). A binary format only divides that by 3-6 (pickle
 81 ms, marshal 43 ms, measured); writing only what changed (an append-only
 change journal replayed on load, or the batch's live state in SQLite) makes it
 constant. Planned with the configuration work.
+
+## Review and Apply took minutes on a big batch (fixed 2026-12-15)
+
+**Seen** on a batch of 6,469 photos, 1,193 of them encoded:
+- choosing a decision for many selected rows froze the window for minutes;
+- Apply then managed about one file a second, even for "Keep original", which
+  only deletes the staged result;
+- during a batch, the table columns could not be resized, so long file names
+  stayed cut.
+
+**Measured, and why.** Both were one change costing the whole batch, done
+once per file.
+
+- **The tables.** Every table sized its columns with Qt's "resize to contents"
+  mode. In that mode Qt measures the column's rows again on every cell change.
+  - A Review row has six cells, so a decision cost **167 ms a row**: 1,200 rows
+    took 3.5 minutes. Without that mode: 0.12 ms.
+  - The Encode page paid it for each finished photo.
+  - That mode is also what locked the column widths.
+  - Selection, sorting and the history were measured too: no effect.
+- **Apply** saved the whole batch after each file. That meant the 9.7 MB batch
+  file plus the history rows, 1–2 s each in v0.1.
+- **"Selected rows"** rebuilt the set of selected rows once for each file of
+  the batch: 1,200 × 6,469 steps.
+
+**Fix.**
+- **Tables size their columns themselves** (`ColumnFitter`): once after a
+  change, at most once a second.
+  - Every column can be dragged; a column sized by hand keeps its width.
+  - The file name column takes the room the others leave, at least 200 px. It
+    can be widened past the window, and the table then scrolls sideways.
+  - Double-clicking a column's edge fits it.
+- **Apply saves at most once a second, plus at the end.** A crash loses at
+  most that second's records.
+  - Apply again finds a "Keep original" done: its result is gone and its
+    original in place.
+  - A replaced file is reported as "staged output is missing". The result is
+    in place; only the record was lost.
+- **Send to phone** writes the copy's manifest at most every 2 s, as the pull
+  already did, instead of after each file. After a crash, a file already on the
+  phone (same size and date) is recognised as sent.
+- **Manifest writes are built in one go** (`json.dumps`), as the batch file is.
+- **"Selected rows"** builds its set once.
+
+**After**, same batch shape (6,469 photos, 1,200 encoded):
+
+| | before | after |
+|---|---|---|
+| 1,200 selected rows → a decision | ~3.5 min | 0.41 s |
+| All undecided → Keep smaller | minutes | 0.6 s with the step before |
+| Apply, 1,200 × Keep original | ~20 min (v0.1) | 0.2 s |
+| Encode page, one row update | ~167 ms | 0.06 ms |
+
+**Rule kept from here on:** work done per file never rewrites the whole batch
+or walks the whole table. Changes are gathered and written as a batch, at most
+once a second, and flushed at the end.

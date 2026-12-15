@@ -62,6 +62,7 @@ COMMON_FOLDERS = ("DCIM/Camera", "DCIM", "Movies", "DCIM/Screen recordings", "Do
 USB2_RATE = 33e6            # bytes/s, for time estimates
 LOCAL_SPARE = 1 << 30       # disk space a copy always leaves free on the PC
 PHONE_FIND_TIMEOUT = 900    # s for one `find` over a phone folder (86,000 files: 21-40 s)
+MANIFEST_SAVE_EVERY_SECONDS = 2.0   # a copy's manifest is written at most this often during a pull or a send
 
 
 class PhoneError(Exception):
@@ -267,8 +268,11 @@ def load_manifest(local):
 def save_manifest(local, man):
     p = os.path.join(local, MANIFEST)
     tmp = p + ".tmp"
+    # Built in one go (the C encoder): json.dump(f) writes piece by piece in
+    # pure Python, 6x slower, and Send to phone saves after every file.
+    text = json.dumps(man, indent=1, sort_keys=True)
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(man, f, indent=1, sort_keys=True)
+        f.write(text)
     os.replace(tmp, p)
 
 
@@ -587,7 +591,7 @@ def _pull(phone, remote_root, local, exts, min_size, recursive, on_event, cancel
             done += size
             res["pulled"] += 1
             res["bytes"] = done
-            if time.time() - saved_at >= 2:
+            if time.time() - saved_at >= MANIFEST_SAVE_EVERY_SECONDS:
                 save_manifest(local, man)
                 saved_at = time.time()
             progress(n, rel, 0, force=n == len(todo))
@@ -790,7 +794,18 @@ def _push(local, on_event, cancel, serial):
         raise PhoneError(f"phone {man.get('model') or ''} ({man['serial']}) is not connected "
                          "over adb -- plug it in, unlock it, and try again")
     clean_temps(phone, root)
+    try:
+        _push_files(phone, local, man, root, work, res, on_event, cancel)
+    finally:
+        save_manifest(local, man)
+    return res
 
+
+def _push_files(phone, local, man, root, work, res, on_event, cancel):
+    # The manifest is saved every MANIFEST_SAVE_EVERY_SECONDS, not after each
+    # file: after a crash, a file already on the phone (same size and date) is
+    # recognised as sent and recorded then.
+    saved_at = time.monotonic()
     for n, (act, orig, new) in enumerate(work, 1):
         if cancel and cancel.is_set():
             res["stopped"] = "cancelled"
@@ -842,11 +857,12 @@ def _push(local, on_event, cancel, serial):
             del man["files"][orig]
         phone.media_scan(dest)
         man["files"][new] = {"size": size, "mtime": int(mtime)}
-        save_manifest(local, man)
         res["sent"].append(new)
         res["freed"] += before - size
         res["done"] += 1
-    return res
+        if time.monotonic() - saved_at >= MANIFEST_SAVE_EVERY_SECONDS:
+            save_manifest(local, man)
+            saved_at = time.monotonic()
 
 
 # ---------------------------------------------------------------- CLI

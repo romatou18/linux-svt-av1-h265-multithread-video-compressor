@@ -129,6 +129,63 @@ def text_item(text, tooltip=None):
     return it
 
 
+class ColumnFitter(QtCore.QObject):
+    """Sizes a table's columns to their contents once after its rows change, at
+    most every COLUMN_FIT_EVERY_SECONDS. Qt's own "resize to contents" mode
+    measures the column's rows again on every cell change (deciding 1,200 rows
+    on the Review page took 167 ms a row, 3.5 minutes; 0.12 ms without it, and
+    the Encode page paid it for each finished photo), and it locks the widths.
+
+    Every column can be dragged; one sized by hand keeps its width from then on.
+    The name column (wide_col) takes the room the others leave, at least
+    NAME_COLUMN_AT_LEAST_PIXELS; widened past the window, the table scrolls."""
+
+    def __init__(self, view, model, wide_col):
+        super().__init__(view)
+        self.view, self.model, self.wide_col = view, model, wide_col
+        self.by_hand = set()            # columns the user sized: never fitted again
+        self.fitting = False
+        self.fitted_at = 0.0
+        self.timer = QtCore.QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.fit)
+        for signal in (model.rowsInserted, model.rowsRemoved, model.dataChanged,
+                       model.modelReset, model.layoutChanged):
+            signal.connect(self.soon)
+        view.horizontalHeader().sectionResized.connect(self.resized)
+        view.viewport().installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QtCore.QEvent.Type.Resize:
+            self.soon()                 # the window changed: the name column's room too
+        return False
+
+    def resized(self, col, _old, _new):
+        if not self.fitting:
+            self.by_hand.add(col)
+
+    def soon(self, *_):
+        if not self.timer.isActive():
+            wait = self.fitted_at + COLUMN_FIT_EVERY_SECONDS - time.monotonic()
+            self.timer.start(max(0, int(wait * 1000)))
+
+    def fit(self):
+        self.fitting = True
+        try:
+            header = self.view.horizontalHeader()
+            for c in range(self.model.columnCount()):
+                if c != self.wide_col and c not in self.by_hand:
+                    self.view.resizeColumnToContents(c)
+            if self.wide_col not in self.by_hand:
+                others = sum(header.sectionSize(c) for c in range(self.model.columnCount())
+                             if c != self.wide_col and not header.isSectionHidden(c))
+                room = self.view.viewport().width() - others
+                header.resizeSection(self.wide_col, max(NAME_COLUMN_AT_LEAST_PIXELS, room))
+        finally:
+            self.fitting = False
+        self.fitted_at = time.monotonic()
+
+
 def make_table(model, stretch_col=0, multi=False, proxy=None):
     proxy = proxy or QtCore.QSortFilterProxyModel()
     proxy.setSourceModel(model)
@@ -147,8 +204,10 @@ def make_table(model, stretch_col=0, multi=False, proxy=None):
     view.verticalHeader().setVisible(False)
     view.verticalHeader().setDefaultSectionSize(24)
     h = view.horizontalHeader()
-    h.setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
-    h.setSectionResizeMode(stretch_col, QtWidgets.QHeaderView.ResizeMode.Stretch)
+    h.setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Interactive)
+    h.setStretchLastSection(False)
+    view.setHorizontalScrollMode(QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel)
+    view.column_fitter = ColumnFitter(view, model, stretch_col)
     return view, proxy
 
 
@@ -629,6 +688,8 @@ class BatchesPage(Page):
 UNITS = {"KB": 1 << 10, "MB": 1 << 20, "GB": 1 << 30}
 BAR_SCALE = 1000           # progress bars count in thousandths (QProgressBar takes ints)
 LISTING_CACHE_S = 600      # a phone folder's file list is reused this long (Refresh: read again)
+COLUMN_FIT_EVERY_SECONDS = 1.0   # tables size their columns to their contents at most this often
+NAME_COLUMN_AT_LEAST_PIXELS = 200   # a table's file name column is never narrower to start with
 
 
 class SizeEdit(QtWidgets.QWidget):
@@ -1813,10 +1874,7 @@ class SelectPage(Page):
         self.win.settings.setValue("list_min", self.min_size.bytes())
         self.win.settings.setValue("list_photo_min", self.photo_min.bytes())
         self.proxy.refresh()
-        h = self.view.horizontalHeader()       # re-fit columns to the rows now listed
-        h.setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Interactive)
-        h.setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
-        h.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.view.column_fitter.soon()         # re-fit columns to the rows now listed
         self.refresh_summary()
 
     def fill_list(self, lw, counts, default_on):
@@ -3347,9 +3405,10 @@ class ReviewPage(Page):
             self.b_push.setEnabled(bool(n) and not encoding)
 
     def selected_items(self):
-        rels = {self.proxy.mapToSource(i).row() for i in self.view.selectionModel().selectedRows()}
+        rows = {self.proxy.mapToSource(i).row() for i in self.view.selectionModel().selectedRows()}
         by_row = {r: rel for rel, r in self.rows.items()}
-        return [it for it in self.win.job.items if it["rel"] in {by_row[r] for r in rels}]
+        chosen = {by_row[r] for r in rows}            # built once, not once per file
+        return [it for it in self.win.job.items if it["rel"] in chosen]
 
     def current_item(self):
         idx = self.view.currentIndex()

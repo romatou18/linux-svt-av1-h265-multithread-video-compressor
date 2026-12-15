@@ -806,9 +806,16 @@ before anything is replaced. The defaults were measured on this library; see
      notes list the quality search's trials (on 16 tiles of the photo).
      **Open** opens either file in the system's viewer.
    - Decide per file, or for a selection (keys `O`/`S`/`B`/`U`):
-     **keep original**, **keep smaller**, **keep both**.
+     **keep original**, **keep smaller**, **keep both**. A thousand rows at
+     once take under a second.
    - **Apply** shows a summary, then does it. Replaced originals go to the
-     **Recycle Bin** (or are deleted permanently if you choose so).
+     **Recycle Bin** (or are deleted permanently if you choose so). The batch
+     is saved once a second while Apply runs, not after each file: a crash
+     loses at most that second's records, and Apply again finishes them
+     (Keep original) or reports the result already in place.
+   - Every table's columns can be dragged wider or narrower, the file name
+     column too (the table then scrolls sideways); a column you sized keeps
+     its width. Double-click a column's edge to fit it to its contents.
 
 What "apply" does on disk:
 

@@ -2876,12 +2876,24 @@ def apply_decisions(job, mode=None, on_event=None):
         raise JobBusy("this batch is still encoding in another process; stop it first")
     actions, _ = plan(job)
     done, errors, freed = 0, [], 0
+    # The batch is saved at most once a second, not after each file: a save
+    # writes the whole batch (a second each on a batch of 8,700 photos), so
+    # 1,200 decisions took 20 minutes. A crash loses at most that second's
+    # records: Apply again finds those files done (a kept original), or
+    # reports "staged output is missing" for a result already in place.
+    saved_at = time.monotonic()
     for n, (it, act) in enumerate(actions, 1):
         src, staged = job.src_path(it), job.staged_path(it)
         tgt = target_info(job.item_target(it))
         tag, ext = tgt["codec"], tgt["ext"]
         on_event({"type": "apply", "rel": it["rel"], "n": n, "of": len(actions), "action": act})
+        job.mark_changed(it)
         try:
+            if act == "keep_original" and not os.path.exists(staged) and os.path.exists(src):
+                # Done before a crash and not saved yet: nothing left to do.
+                it.update(applied="kept original", final=src, error=None)
+                done += 1
+                continue
             if not os.path.exists(staged) or os.path.getsize(staged) != it["out_size"]:
                 raise RuntimeError("staged output is missing or changed")
             if act == "keep_original":
@@ -2924,7 +2936,11 @@ def apply_decisions(job, mode=None, on_event=None):
                        "tmpfs...); nothing was changed -- apply again with permanent deletion")
             errors.append((it["rel"], why))
             it["error"] = f"apply failed: {why}"
-        job.save()
+        finally:
+            if time.monotonic() - saved_at >= Job.SAVE_EVERY_SECONDS:
+                job.save(only_changed=True)
+                saved_at = time.monotonic()
+    job.save(only_changed=True)
     # Tidy empty staging folders.
     root = job.data["staging_root"]
     if os.path.isdir(root):
