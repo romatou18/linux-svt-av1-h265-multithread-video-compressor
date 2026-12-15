@@ -30,6 +30,8 @@ pulled cable leaves the phone as it was.
 """
 
 import argparse
+import collections
+import concurrent.futures
 import json
 import os
 import shlex
@@ -63,6 +65,16 @@ USB2_RATE = 33e6            # bytes/s, for time estimates
 LOCAL_SPARE = 1 << 30       # disk space a copy always leaves free on the PC
 PHONE_FIND_TIMEOUT = 900    # s for one `find` over a phone folder (86,000 files: 21-40 s)
 MANIFEST_SAVE_EVERY_SECONDS = 2.0   # a copy's manifest is written at most this often during a pull or a send
+# Send to phone, in batches (push): measured on a Galaxy over USB 2, see VIDSHRINK_NOTES.
+PUSH_BATCH_FILES = 100              # files checked, uploaded and moved into place together
+PUSH_BATCH_BYTES = 256 << 20        # and at most this much per batch (~13 s over USB 2)
+PUSH_STREAMS = 2                    # `adb push` commands at once (two: ~20 MB/s, one: ~18)
+PUSH_FILES_PER_COMMAND = 25         # files per `adb push` command (progress moves this often)
+PHONE_FILES_PER_COMMAND = 50        # paths per mv or rm command in a phone script
+PUSH_BYTES_PER_SECOND = 18e6        # PC -> phone over USB 2, measured 18-21 MB/s (estimates)
+PUSH_SECONDS_PER_FILE = 0.01        # on top: what the overlap does not hide, and the scans
+PUSH_STAGING = ".vidshrink-up"      # hidden folder beside the destination files, uploaded into
+ADB_SHELL_COMMAND_MAX_CHARS = 24_000   # one phone script at most (adb allows 65,502; Windows less)
 
 
 class PhoneError(Exception):
@@ -163,11 +175,12 @@ class Phone:
             return None
 
     def media_scan(self, path):
-        # Re-reads a replaced file (new size, codec, duration) and drops the row
-        # of a deleted one -- otherwise the Gallery shows stale info or a dead
-        # thumbnail until something else triggers a scan.
+        """Have MediaProvider (re)read path: a file, or a whole folder with its
+        sub-folders. Re-reads replaced and moved files (size, date, dimensions)
+        and drops the rows of deleted ones; otherwise the Gallery shows stale
+        info or a dead thumbnail. ~1.5 s for one file, ~2.5 s for a folder of 100."""
         self.shell("content call --uri content://media --method scan_file --arg "
-                   + shlex.quote(path))
+                   + shlex.quote(path), timeout=PHONE_FIND_TIMEOUT)
 
     def playback_profile(self):
         """What this phone's decoders declare they play (playback.py), or None."""
@@ -752,44 +765,95 @@ def check_playable(path):
         return False
 
 
-def upload(phone, local_file, dest, mtime, overwrite):
-    """Put local_file on the phone at dest, carrying mtime. Returns an error or None."""
-    rdir, base = dest.rsplit("/", 1)
-    # Leading dot: MediaProvider does not index dotfiles, so a half-pushed temp
-    # never shows up in the Gallery.
-    tmp = f"{rdir}/.{base}.phonesync.tmp"
-    size = os.path.getsize(local_file)
-    r = phone.adb("push", local_file, tmp)
-    st = phone.stat(tmp)
-    if r.returncode != 0 or not st or st[0] != size:
-        phone.shell(f"rm -f {sh(tmp)}")
-        return f"upload failed: {r.stderr.strip()[:200] or f'{st and st[0]} of {size} bytes'}"
-    # `touch -d @epoch`, never `touch -t`: toybox applies the CURRENT UTC offset to
-    # -t, so dates from the other DST phase would land an hour out.
-    phone.shell(f"touch -d @{int(mtime)} {sh(tmp)}")
-    flag = "-f" if overwrite else "-n"
-    mv = phone.shell(f"mv {flag} {sh(tmp)} {sh(dest)}; [ -e {sh(tmp)} ] || echo MOVED")
-    st = phone.stat(dest)
-    if mv.strip() != "MOVED" or not st or st[0] != size:
-        phone.shell(f"rm -f {sh(tmp)}")
-        return "could not move into place (name taken?)"
-    return None
+def _scripts(head, lines):
+    """Phone shell scripts: head, then as many of lines as fit in
+    ADB_SHELL_COMMAND_MAX_CHARS, in order (usually one)."""
+    scripts, cur, size = [], [], len(head)
+    for line in lines:
+        if cur and size + 1 + len(line) > ADB_SHELL_COMMAND_MAX_CHARS:
+            scripts.append("\n".join([head] + cur))
+            cur, size = [], len(head)
+        cur.append(line)
+        size += 1 + len(line)
+    if cur:
+        scripts.append("\n".join([head] + cur))
+    return scripts
 
 
-def clean_temps(phone, root):
-    """Delete upload temps (.<name>.phonesync.tmp) a pulled cable or a crash left
-    under root. Hidden, so the Gallery never showed them; they only took space."""
-    # -delete, not `-exec rm {} +` (toybox ran that on a fraction of the files).
-    phone.shell(f"find -H {sh(root)} -type f -name '.*.phonesync.tmp' -delete "
-                "2>/dev/null; true", timeout=PHONE_FIND_TIMEOUT)
+# What is at many paths, read by ONE `stat` command per PHONE_FILES_PER_COMMAND
+# paths (a program started per path costs ~15 ms on the phone: seconds per
+# batch). One line per path that exists: raw mode in hex, size, date, then the
+# path exactly as given; nothing for a missing one (its error goes nowhere).
+_STAT_FORMAT = "'%f %s %Y %n'"
+
+
+def _stat_cmds(paths):
+    return [f"stat -c {_STAT_FORMAT} -- "
+            + " ".join(sh(p) for p in paths[i:i + PHONE_FILES_PER_COMMAND]) + " 2>/dev/null"
+            for i in range(0, len(paths), PHONE_FILES_PER_COMMAND)]
+
+
+def _parse_stats(out, paths):
+    """{path: (size, mtime)} for a regular file, {path: None} for anything else
+    there (a folder, a link), no key where nothing exists. A path holding a
+    newline cannot be read back: it counts as missing (so is never touched)."""
+    want, found = set(paths), {}
+    for line in out.splitlines():
+        parts = line.split(" ", 3)
+        if len(parts) != 4 or parts[3] not in want:
+            continue
+        try:
+            mode, size, mtime = int(parts[0], 16), int(parts[1]), int(parts[2])
+        except ValueError:
+            continue
+        found[parts[3]] = (size, mtime) if mode & 0o170000 == 0o100000 else None
+    return found
+
+
+def stat_many(phone, paths, before=""):
+    """What is at each of paths (_parse_stats), in one adb call (more only past
+    ADB_SHELL_COMMAND_MAX_CHARS). before: shell lines run first (cd, mkdir...)."""
+    found = {}
+    for script in _scripts(before or "true", _stat_cmds(paths)):
+        found.update(_parse_stats(phone.shell(script), paths))
+    return found
+
+
+def push_seconds(files, nbytes):
+    """About how long push takes for files totalling nbytes, over USB 2: the
+    upload, plus moving each file into place (overlapped with the next batch's
+    upload, so mostly hidden), plus one media scan per folder."""
+    return nbytes / PUSH_BYTES_PER_SECOND + files * PUSH_SECONDS_PER_FILE
 
 
 def push(local, on_event=None, cancel=None, serial=None):
-    """Send what vidshrink changed in local back to the phone it came from.
+    """Send what vidshrink changed in local back to the phone it came from, in
+    batches of up to PUSH_BATCH_FILES files (and PUSH_BATCH_BYTES):
+
+    1. One adb call checks the whole batch on the phone (what is at each
+       destination, each original unchanged since it was copied) and one `df`
+       the room.
+    2. The files are uploaded, PUSH_STREAMS `adb push` commands at once, into a
+       hidden staging folder (PUSH_STAGING) beside their destination: the
+       Gallery never shows a half-sent file. adb keeps each file's date.
+    3. One script moves them into place (`mv -f` over an unchanged original,
+       `mv -n` for a new name: never over another file), checks every result,
+       then the originals of renamed files are deleted (only if unchanged).
+       This runs while the next batch uploads.
+    4. The phone's media index is refreshed once per folder at the very end,
+       not once per file (~1.5 s each: hours for thousands of photos).
+
+    No per-file call to the phone anywhere. Events: {"type": "push", "n", "of",
+    "rel", "action"} once per file as its upload starts (or as it is found
+    already sent, or refused), then one with action "scan" per folder.
+
     Returns {"done", "of", "freed", "errors": [(rel, why)], "missing": [rel],
              "stopped": reason or None, "sent": [local rel now on the phone]}."""
     with _busy(local):
         return _push(local, on_event, cancel, serial)
+
+
+_PHONE_GONE = "the phone was disconnected (or stopped answering)"
 
 
 def _push(local, on_event, cancel, serial):
@@ -802,82 +866,332 @@ def _push(local, on_event, cancel, serial):
     work = [x for x in acts if x[0] != "missing"]
     res = {"done": 0, "of": len(work), "freed": 0, "errors": [], "sent": [],
            "missing": [o for a, o, _ in acts if a == "missing"], "stopped": None}
-    if not work:
+    if not work and not man.get("unscanned"):
         return res
     phone = Phone(serial or man["serial"], man.get("model", ""))
     if not phone.connected():
         raise PhoneError(f"phone {man.get('model') or ''} ({man['serial']}) is not connected "
                          "over adb -- plug it in, unlock it, and try again")
-    clean_temps(phone, root)
+    sends = [_Send(local, man, *w) for w in work]
+    folders = sorted({f.folder for f in sends})
     try:
-        _push_files(phone, local, man, root, work, res, on_event, cancel)
+        _clean_staging(phone, root, folders)
+        _push_files(phone, local, man, root, sends, res, on_event, cancel)
+    except (PhoneError, subprocess.TimeoutExpired):
+        res["stopped"] = _PHONE_GONE
     finally:
+        try:
+            if res["stopped"] != _PHONE_GONE:
+                _clean_staging(phone, root, folders)
+        finally:
+            save_manifest(local, man)
+    if man.get("unscanned") and res["stopped"] != _PHONE_GONE:
+        try:
+            _scan_folders(phone, root, man, len(work), on_event)
+        except (PhoneError, subprocess.TimeoutExpired):
+            pass                  # the folders stay listed: the next push scans them
         save_manifest(local, man)
     return res
 
 
-def _push_files(phone, local, man, root, work, res, on_event, cancel):
-    # The manifest is saved every MANIFEST_SAVE_EVERY_SECONDS, not after each
-    # file: after a crash, a file already on the phone (same size and date) is
-    # recognised as sent and recorded then.
+def _clean_staging(phone, root, folders):
+    """Remove the staging folders (and the upload temps of versions before 0.1.2)
+    of the folders this push sends to: what a crash or a pulled cable left."""
+    lines = []
+    for d in folders:
+        at = f"./{d}" if d else "."
+        lines.append(f"rm -rf -- {sh(at + '/' + PUSH_STAGING)}; "
+                     f"rm -f -- {sh(at)}/.*.phonesync.tmp 2>/dev/null")
+    for script in _scripts(f"cd {sh(root)} || exit 1", lines):
+        phone.shell(script + "\ntrue")
+
+
+class _Send:
+    """One file of a push: where it goes, what it replaces, what became of it."""
+
+    def __init__(self, local, man, act, orig, new):
+        self.act, self.orig, self.new = act, orig, new
+        self.lp = _local(local, new)
+        self.size = os.path.getsize(self.lp)
+        self.m = man["files"][orig] if orig else None          # the original, as pulled
+        self.mtime = int(self.m["mtime"] if self.m else os.path.getmtime(self.lp))
+        folder, _, name = new.rpartition("/")
+        self.folder = folder                                   # relative to the phone folder
+        at = f"./{folder}" if folder else "."
+        self.dest = f"{at}/{name}"                             # relative paths, from root
+        self.staged = f"{at}/{PUSH_STAGING}/{name}"
+        self.staging = man["remote_root"] + (f"/{folder}" if folder else "") + "/" + PUSH_STAGING
+        self.orig_at = f"./{orig}" if orig else None
+        self.landed = False     # already on the phone (sent before a crash)
+        self.uploaded = False   # its upload ran (checked in staging by _finish_batch)
+        self.upload_err = None  # what adb said, if its command failed
+        self.error = None       # (rel, why) once refused or failed
+        self.status = None      # set by _finish_batch: "ok", "kept" or an _FINISH_ERRORS key
+
+
+_FINISH_ERRORS = {
+    "short": "upload failed: its size or date on the phone is wrong",
+    "changed": "changed on the phone since it was copied; left as it is",
+    "taken": "a file of that name is already on the phone; not replaced",
+    "wrong": "moved into place, but its size or date on the phone is wrong",
+    "lost": "no answer from the phone",
+}
+
+
+def _push_files(phone, local, man, root, sends, res, on_event, cancel):
+    left = collections.deque(sends)
+    told = 0
+
+    def tell(f):
+        nonlocal told
+        told += 1
+        on_event({"type": "push", "n": told, "of": len(sends), "rel": f.orig or f.new,
+                  "action": f.act})
+
+    # Batch k is moved into place (its own adb calls, in this thread) while batch
+    # k+1 uploads: the phone's work per file hides behind the USB transfer. The
+    # manifest is changed only here, in this thread, and saved at most every
+    # MANIFEST_SAVE_EVERY_SECONDS and at the end: after a crash, a file already
+    # on the phone (same size and date) is recognised as sent and recorded then.
     saved_at = time.monotonic()
-    for n, (act, orig, new) in enumerate(work, 1):
-        if cancel and cancel.is_set():
-            res["stopped"] = "cancelled"
-            break
-        lp = _local(local, new)
-        size = os.path.getsize(lp)
-        dest = f"{root}/{new}"
-        on_event({"type": "push", "n": n, "of": len(work), "rel": orig or new, "action": act})
-        before = man["files"][orig]["size"] if orig else 0
-        m = man["files"][orig] if orig else None
-        mtime = m["mtime"] if m else int(os.path.getmtime(lp))
-        # Already there -- sent before a crash or a pulled cable, but not recorded:
-        # the file at dest has exactly this size and the date push gives it.
-        landed = phone.stat(dest) == (size, mtime)
-        if m and not landed and phone.stat(f"{root}/{orig}") != (m["size"], m["mtime"]):
-            res["errors"].append((orig, "changed or gone on the phone since it was copied; "
-                                        "left as it is"))
-            continue
-        if not landed:
-            if act != "replace" and phone.exists(dest):
-                res["errors"].append((new, f"{dest} already exists on the phone"))
-                continue
-            if not check_playable(lp):
-                res["errors"].append((new, "does not open here (damaged?); not sent"))
-                continue
-            free = phone.free(root)
-            # A replacement needs room for the new copy before the old one goes.
-            if free is not None and size > free - PHONE_MARGIN:
-                res["stopped"] = (f"the phone is too full ({human(free)} free) for {new} "
-                                  f"({human(size)})")
-                break
-            err = upload(phone, lp, dest, mtime, overwrite=(act == "replace"))
-            if err:
-                res["errors"].append((new, err))
-                if not phone.connected():
-                    res["stopped"] = "the phone was disconnected"
+    finishing = None
+    with concurrent.futures.ThreadPoolExecutor(1) as finisher:
+        try:
+            while left and not res["stopped"]:
+                if cancel and cancel.is_set():
+                    res["stopped"] = "cancelled"
                     break
-                continue
-        if act == "rename":
-            o = root + "/" + orig
-            # After a crash the original may be gone already -- or changed since,
-            # then it is not ours to delete.
-            if m and phone.stat(o) == (m["size"], m["mtime"]):
-                gone = phone.shell(f"rm -f {sh(o)}; [ -e {sh(o)} ] || echo GONE").strip() == "GONE"
-                if not gone:
-                    res["errors"].append((orig, f"{new} is on the phone but {orig} could not "
-                                                "be deleted"))
-            phone.media_scan(o)
-            del man["files"][orig]
-        phone.media_scan(dest)
-        man["files"][new] = {"size": size, "mtime": int(mtime)}
-        res["sent"].append(new)
-        res["freed"] += before - size
-        res["done"] += 1
-        if time.monotonic() - saved_at >= MANIFEST_SAVE_EVERY_SECONDS:
-            save_manifest(local, man)
-            saved_at = time.monotonic()
+                batch = [left.popleft()]
+                nbytes = batch[0].size
+                while (left and len(batch) < PUSH_BATCH_FILES
+                       and nbytes + left[0].size <= PUSH_BATCH_BYTES):
+                    nbytes += left[0].size
+                    batch.append(left.popleft())
+                send = _check_batch(phone, root, batch, left, res, tell)
+                _upload_batch(phone, root, send, tell, cancel)
+                if finishing is not None:
+                    _record_batch(man, res, finishing.result(), root)
+                finishing = finisher.submit(_finish_batch, phone, root, batch)
+                if time.monotonic() - saved_at >= MANIFEST_SAVE_EVERY_SECONDS:
+                    save_manifest(local, man)
+                    saved_at = time.monotonic()
+        finally:
+            if finishing is not None:
+                try:
+                    _record_batch(man, res, finishing.result(), root)
+                except (PhoneError, subprocess.TimeoutExpired):
+                    res["stopped"] = _PHONE_GONE
+
+
+def _check_batch(phone, root, batch, left, res, tell):
+    """One adb call for the whole batch (and its staging folders made), one df.
+    Returns the files to upload; the others are found already sent, refused,
+    or put back at the front of left (no room yet: the batch's replacements
+    free some). No room at all stops the push."""
+    paths = sorted({f.dest for f in batch} | {f.orig_at for f in batch if f.orig_at})
+    mk = " ".join(sorted({sh(f.staging) for f in batch}))
+    st = stat_many(phone, paths, before=f"cd {sh(root)} || exit 1\nmkdir -p -- {mk}")
+    send = []
+    for f in batch:
+        if st.get(f.dest) == (f.size, f.mtime):
+            # Sent before a crash or a pulled cable, but not recorded: the file at
+            # dest has exactly this size and the date push gives it.
+            f.landed = True
+        elif f.m and st.get(f.orig_at) != (f.m["size"], f.m["mtime"]):
+            f.error = (f.orig, "changed or gone on the phone since it was copied; left as it is")
+        elif f.act != "replace" and f.dest in st:
+            f.error = (f.new, f"{root}/{f.new} already exists on the phone")
+        elif not check_playable(f.lp):
+            f.error = (f.new, "does not open here (damaged?); not sent")
+        else:
+            send.append(f)
+            continue
+        tell(f)
+    free = phone.free(root)
+    if free is not None:
+        # A replacement needs room for the new copy before the old one goes.
+        room, fits = free - PHONE_MARGIN, 0
+        while fits < len(send) and send[fits].size <= room:
+            room -= send[fits].size
+            fits += 1
+        if fits < len(send):
+            if not fits:
+                res["stopped"] = (f"the phone is too full ({human(free)} free) for "
+                                  f"{send[0].new} ({human(send[0].size)})")
+            left.extendleft(reversed(send[fits:]))
+            for f in send[fits:]:
+                batch.remove(f)
+            send = send[:fits]
+    return send
+
+
+def _upload_batch(phone, root, files, tell, cancel):
+    """Upload files into their staging folders: `adb push` of up to
+    PUSH_FILES_PER_COMMAND files of one folder per command, PUSH_STREAMS commands
+    at once. adb keeps each file's date, so it is set here first. Sets
+    f.uploaded, or f.error. A cancel starts no more and ends those under way."""
+    for f in files:
+        if int(os.path.getmtime(f.lp)) != f.mtime:
+            os.utime(f.lp, (f.mtime, f.mtime))
+    by_folder = {}
+    for f in files:
+        by_folder.setdefault(f.folder, []).append(f)
+    commands = [fs[i:i + PUSH_FILES_PER_COMMAND]
+                for fs in by_folder.values() for i in range(0, len(fs), PUSH_FILES_PER_COMMAND)]
+    live = set()
+
+    def run(group):
+        proc = subprocess.Popen([adb_path(), "-s", phone.serial, "push",
+                                 *[f.lp for f in group], group[0].staging + "/"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                                stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        live.add(proc)
+        try:
+            return proc.communicate()[1], proc.returncode
+        finally:
+            live.discard(proc)
+
+    waiting, running = collections.deque(commands), {}
+    with concurrent.futures.ThreadPoolExecutor(PUSH_STREAMS) as pool:
+        while waiting or running:
+            cancelled = cancel is not None and cancel.is_set()
+            if cancelled:
+                for proc in list(live):
+                    proc.terminate()
+            while waiting and len(running) < PUSH_STREAMS and not cancelled:
+                group = waiting.popleft()
+                for f in group:
+                    tell(f)
+                running[pool.submit(run, group)] = group
+            if not running:
+                break
+            done, _ = concurrent.futures.wait(running, timeout=0.25,
+                                              return_when=concurrent.futures.FIRST_COMPLETED)
+            for fut in done:
+                group = running.pop(fut)
+                err, code = fut.result()
+                for f in group:
+                    # Even if adb failed part way, most of the group may be there:
+                    # each is checked in staging (size and date) by _finish_batch.
+                    # Cut short by a cancel: left in staging, removed at the end.
+                    f.uploaded = not cancelled
+                    if code != 0:
+                        f.upload_err = err.strip()[:200] or f"adb exited {code}"
+    # Never started (a cancel): nothing of them on the phone, not told, not sent.
+
+
+def _finish_batch(phone, root, batch):
+    """Move a batch's uploaded files into place and check them: three adb calls
+    for the whole batch, whatever its size. Sets f.status for each file
+    uploaded or found already sent; returns the batch."""
+    cd = f"cd {sh(root)} || exit 1"
+    up = [f for f in batch if f.uploaded]
+    # 1. What was uploaded (size and date), and the destinations as they are now.
+    paths = sorted({f.staged for f in up} | {f.dest for f in up}
+                   | {f.orig_at for f in batch if f.orig_at and (f.uploaded or f.landed)})
+    st = stat_many(phone, paths, before=cd)
+    move_f, move_n, drop = {}, {}, []
+    for f in up:
+        if st.get(f.staged) != (f.size, f.mtime):
+            f.status = "short"
+            drop.append(f.staged)
+        elif f.act == "replace" and st.get(f.dest) != (f.m["size"], f.m["mtime"]):
+            f.status = "changed"         # the original changed meanwhile: not ours to overwrite
+            drop.append(f.staged)
+        elif f.act != "replace" and f.dest in st:
+            f.status = "taken"
+            drop.append(f.staged)
+        else:
+            (move_f if f.act == "replace" else move_n).setdefault(f.folder, []).append(f)
+    # 2. Move into place, one mv per folder and kind, then check each result.
+    lines = []
+    for flag, groups in (("-f", move_f), ("-n", move_n)):
+        for folder, fs in groups.items():
+            at = f"./{folder}" if folder else "."
+            for i in range(0, len(fs), PHONE_FILES_PER_COMMAND):
+                lines.append(f"mv {flag} -- "
+                             + " ".join(sh(f.staged) for f in fs[i:i + PHONE_FILES_PER_COMMAND])
+                             + f" {sh(at)}/")
+    if drop:
+        lines.append("rm -f -- " + " ".join(sh(x) for x in drop))
+    moved = [f for groups in (move_f, move_n) for fs in groups.values() for f in fs]
+    check = sorted({f.dest for f in moved} | {f.staged for f in moved})
+    if lines or check:
+        out = ""
+        for script in _scripts(cd, lines + ["true"] + _stat_cmds(check)):
+            out += phone.shell(script) + "\n"
+        after = _parse_stats(out, check)
+    else:
+        after = {}
+    for f in moved:
+        if after.get(f.dest) == (f.size, f.mtime) and f.staged not in after:
+            f.status = "ok"
+        elif f.staged in after:            # mv -n left it: the name was taken meanwhile
+            f.status = "taken"
+        else:
+            f.status = "wrong"
+    # 3. The originals of renamed files: deleted only if unchanged since copied.
+    gone = [f for f in batch if f.act == "rename" and (f.status == "ok" or f.landed)
+            and st.get(f.orig_at) == (f.m["size"], f.m["mtime"])]
+    for f in batch:
+        if f.landed and f.status is None:
+            f.status = "ok"
+    if gone:
+        rm = [f.orig_at for f in gone]
+        out = ""
+        for script in _scripts(cd, ["rm -f -- " + " ".join(sh(x) for x in rm[i:i + PHONE_FILES_PER_COMMAND])
+                                    for i in range(0, len(rm), PHONE_FILES_PER_COMMAND)]
+                               + ["true"] + _stat_cmds(rm)):
+            out += phone.shell(script) + "\n"
+        still = _parse_stats(out, rm)
+        for f in gone:
+            if f.orig_at in still:
+                f.status = "kept"
+    return batch
+
+
+def _record_batch(man, res, batch, root):
+    """Record a finished batch: in the manifest, the result, and the folders to
+    re-index at the end."""
+    for f in batch:
+        if f.error:
+            res["errors"].append(f.error)
+        if f.status in ("ok", "kept"):
+            if f.act == "rename":
+                man["files"].pop(f.orig, None)
+            man["files"][f.new] = {"size": f.size, "mtime": f.mtime}
+            res["sent"].append(f.new)
+            res["freed"] += (f.m["size"] if f.m else 0) - f.size
+            res["done"] += 1
+            folder = f"{root}/{f.folder}" if f.folder else root
+            unscanned = man.setdefault("unscanned", [])
+            if folder not in unscanned:
+                unscanned.append(folder)
+            if f.status == "kept":
+                res["errors"].append((f.orig, f"{f.new} is on the phone but {f.orig} could not "
+                                              "be deleted"))
+        elif f.status is not None:
+            why = _FINISH_ERRORS.get(f.status, f.status)
+            if f.status == "short" and f.upload_err:
+                why = f"upload failed: {f.upload_err}"
+            res["errors"].append((f.orig if f.status == "changed" else f.new, why))
+
+
+def _scan_folders(phone, root, man, of, on_event):
+    """One media scan per folder that received files, at the end of the push:
+    a scan reads sub-folders too, so a folder inside another one on the list is
+    not scanned again. adb's renames reach the index only as bare rows (no size,
+    date or dimensions) until then. The list is kept in the manifest
+    ("unscanned"): a push cut short leaves it to the next one."""
+    folders = sorted(set(man["unscanned"]))
+    tops = [d for d in folders if not any(d.startswith(t + "/") for t in folders if t != d)]
+    for d in tops:
+        on_event({"type": "push", "n": of, "of": of, "action": "scan",
+                  "rel": "updating the phone's media index (the Gallery): "
+                         + (d[len(root) + 1:] or d)})
+        phone.media_scan(d)
+        man["unscanned"] = [x for x in man["unscanned"] if x != d and not x.startswith(d + "/")]
+    del man["unscanned"]
 
 
 # ---------------------------------------------------------------- CLI

@@ -1058,23 +1058,40 @@ After that the wizard runs as usual:
     `IMG_1.heic` (a photo is checked to really be what its extension says
     before it is sent);
   - "keep both" adds the new file beside the original;
-  - the file date is carried over, and Android re-indexes each file so the
-    Gallery shows the new size.
+  - the file date is carried over, and Android re-indexes the folders once,
+    at the end of the send, so the Gallery shows the new sizes.
+  - **Sending is batched:** up to 100 files (256 MB) at a time. Per batch:
+    - one call checks them all on the phone, and one `df` the room;
+    - two `adb push` commands upload them;
+    - one script moves them into place and checks them, while the next batch
+      uploads.
+
+    The phone's media index is refreshed once per folder at the end, not once
+    per file (~1.5 s each). On a Galaxy over USB 2, 100 photos take ~10 s
+    (about 100 ms a photo), against ~6 minutes before (3.6 s a photo). Big
+    files are limited by USB 2 instead, at ~18 MB/s.
 
   Originals deleted on the phone are gone from it, because Android has no
   recycle bin over USB. Their local copies go where the Review page says,
   the Recycle Bin by default, so they remain your safety net.
 
 How the phone side stays safe:
-- Each upload goes to a hidden temp name, is checked byte for byte, and only
-  then replaces the original.
+- Each upload goes to a hidden staging folder (`.vidshrink-up`) beside its
+  destination, so the Gallery never shows a half-sent file. Its size and date
+  are checked there, and only then does it replace the original (`mv -f`),
+  or take its new name (`mv -n`, never over another file). The original of a
+  renamed file is deleted only once the new one is checked in place, and
+  only if it is unchanged.
 - A phone file that changed after the copy is left alone.
 - Push stops before the phone gets within 300 MB of full.
 - If the phone was unplugged, the results stay queued. The Review page says
   so, and **Send to phone…** retries.
-- An upload interrupted by a crash is finished cleanly by the next send: a file
-  that had already landed is recognised (same size and date) and not sent
-  twice, and leftover temp files are deleted.
+- A send interrupted by a crash is finished cleanly by the next one:
+  - a file that had already landed is recognised (same size and date) and not
+    sent twice;
+  - the staging folders left behind are deleted;
+  - folders still waiting for their media scan are remembered in the copy's
+    manifest, and scanned then.
 
 Local copies are cleaned up as you go:
 - Once a file is safely on the phone, its working copy on the PC is deleted,
@@ -1240,6 +1257,7 @@ To see what the GUI or the CLI is doing at this moment, without stopping it:
 
 ## Files
 
+- `CHANGELOG.md` — the major fixes by version, with what was measured
 - `vidshrink_gui.py` — PyQt6/PySide6 wizard: select → encode (pause/resume) → review → apply
 - `vidshrink.py` — the same batches from the command line
 - `vidshrink_core.py` — probing, encoder detection, batch jobs, runner, apply logic (no GUI code)

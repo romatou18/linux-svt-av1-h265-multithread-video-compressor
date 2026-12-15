@@ -1160,3 +1160,91 @@ offscreen Encode page holding 6,469 files:
 
 Review ▸ still came on within 2 s of the first file done, and stayed off when
 files only failed.
+
+## Send to phone: batched, 35× faster (2026-12-15)
+
+**Seen.** Send to phone took 3.6 s a photo. That is 1,448 s for 400 photos,
+and about 9 hours for the user's 9,000.
+
+**Where the time went.** It was not the copy. Uploading 100 photos (70 MB) one
+`adb push` at a time takes 5.5 s. Each file also cost about 12 separate adb
+calls:
+- `stat` of the destination, then of the original;
+- `exists`, then `df`;
+- the push, then `stat` of the temp;
+- `touch`, then `mv`;
+- `stat` of the destination again, then of the original;
+- `rm`;
+- two media scans (`content call … scan_file`), ~1.5 s each.
+
+**Measured on the phone** (Galaxy, Android 16, USB 2), 100 photos, 70 MB:
+
+| upload method | time | notes |
+|---|---|---|
+| one `adb push` per file | 5.5 s | 12.8 MB/s |
+| 4 per-file pushes at once | 4.1 s | 17.1 MB/s |
+| one `adb push` of all 100 | 3.8 s | 18.7 MB/s |
+| two pushes of 50 at once | 3.4 s | 20.7 MB/s |
+| tar over `adb exec-in` | wrong | returns before the phone has unpacked (87 of 100 there) |
+| tar over `adb shell -T` | 3.8 s | 18.5 MB/s; no gain over `adb push` |
+
+| phone-side step, per file | internal | SD card (exFAT) |
+|---|---|---|
+| one `mv` per file | 45 ms | 49 ms |
+| one `mv` for 50 files | 19 ms | 34 ms |
+| one `stat` program per path | ~15 ms | |
+| one media scan of a folder of 100 | 2.7 s (once) | 2.4 s (once) |
+
+Also checked:
+- **`adb push` keeps each file's date,** odd seconds included, on internal
+  storage and on the exFAT SD card. So no `touch` is needed: the PC file gets
+  the original's date first.
+- **One `mv -n` with many files** moves the free names and leaves a taken one
+  in place, unoverwritten.
+- **Staging outside the media layer is closed to adb on Android 16:**
+  `/mnt/media_rw`, `/mnt/pass_through`, `/data/media` and `/mnt/user`.
+  Only `/data/local/tmp` is writable, and it is another file system: files
+  staged there would have to be copied through the media layer anyway, which
+  costs more than a move. Every create, move or delete in a user folder goes
+  through Android's storage layer (MediaProvider), about 20–45 ms a file;
+  without root this cannot be avoided, only batched and overlapped.
+
+**Now** (`phonesync.push`), batches of `PUSH_BATCH_FILES` (100) files or
+`PUSH_BATCH_BYTES` (256 MB):
+1. **Check:** one adb call checks all the batch's destinations and
+   originals, and makes its staging folders; one `df` checks the room.
+2. **Upload:** into a hidden staging folder (`PUSH_STAGING`, `.vidshrink-up`)
+   beside each destination. `PUSH_STREAMS` (2) `adb push` commands run at
+   once, with `PUSH_FILES_PER_COMMAND` (25) files each.
+3. **Finish** (`_finish_batch`), while the next batch uploads:
+   - one `stat` of what was uploaded and of the destinations;
+   - one `mv -f` per folder for replacements (only over an unchanged
+     original), one `mv -n` for new names;
+   - one `stat` to check every result;
+   - one `rm` of the renamed originals (only if unchanged), and a `stat`
+     that they are gone.
+
+   Paths are read by one `stat` per 50 paths (`PHONE_FILES_PER_COMMAND`), not
+   one program per path. That alone took 100 photos from 19.8 s to 10.4 s.
+4. **Scan:** one media scan per folder at the very end. The folders are
+   listed in the manifest (`unscanned`) until scanned, so a push cut short
+   leaves them to the next one.
+
+The manifest is changed only by the main thread, and saved every 2 s and at
+the end.
+
+**Tested on the phone** (my own test folders, removed after; 100 synthetic
+photos, 92 renamed .jpg → .webp, 8 replaced, 1 new, 5 with odd names: spaces,
+an apostrophe, accents, a leading `-`, `&` and `$`):
+- 101 sent in 10.4 s on internal storage (103 ms a photo), against 3.6 s a
+  photo before. Steps: check 0.45 s, upload 2.0 s, finish 5.6 s, scan 2.3 s.
+- **Correct:**
+  - every file is at the manifest's size and date, and the renamed
+    originals are gone;
+  - no staging folder is left, and nothing is left to scan;
+  - the media index lists every result with its size;
+  - a second push finds nothing to do.
+- **Safe:**
+  - an original changed on the phone after the copy is left as it is;
+  - a name already taken on the phone is not overwritten, and its original
+    is kept.
