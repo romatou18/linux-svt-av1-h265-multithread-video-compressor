@@ -1107,3 +1107,19 @@ connected (`Runner._plan_dropped_copies`), such files wait.
   - the manifest marked the 7 as here again, with the phone's sizes and dates;
   - no `.part` was left;
   - without the phone, all were left as they are, said once.
+
+## Seeing what a running batch is doing (2026-12-15)
+
+The stall and the Review freeze were both found by looking at thread stacks
+while the program was slow. Two ways to do this now:
+- **`kill -USR1 <pid>`.** The GUI and the CLI register
+  `faulthandler.register(signal.SIGUSR1, all_threads=True)` in `main()`. Each
+  thread's stack goes to stderr and the run goes on. Tested on an offscreen GUI
+  and on a CLI photo run: the stacks were printed, the slots showed in
+  `_encode_image`, and both kept running. Windows has no SIGUSR1, so it is
+  skipped there.
+- **py-spy 0.4.4** attaches to Python 3.14.7 without sudo here
+  (`kernel.yama.ptrace_scope` is 0). On the user's running batch,
+  `py-spy dump --nonblocking` showed each photo slot thread waiting in
+  `Worker.run` while its worker process does the encode. This is the
+  intended shape since the dispatch fix.

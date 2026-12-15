@@ -16,8 +16,10 @@ Runs on Linux and Windows with PyQt6 (or PySide6) and ffmpeg. Batches are the
 same ones the CLI (vidshrink.py) uses, kept in the database (ledger.py).
 """
 
+import faulthandler
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -3940,6 +3942,11 @@ class Window(QtWidgets.QMainWindow):
 
 
 def main():
+    # kill -USR1 <pid>: every thread's Python stack, printed to the terminal the
+    # app was started from, without stopping it (README: "When it looks stuck
+    # or slow"). Windows has no SIGUSR1.
+    if hasattr(signal, "SIGUSR1"):
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
     QtCore.QCoreApplication.setApplicationName(APP_TITLE)
     app = QtWidgets.QApplication(sys.argv)
     app.setStyle("Fusion")

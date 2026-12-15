@@ -19,9 +19,13 @@ replaced.
 The GUI wizard (vidshrink_gui.py) drives the same engine and the same batches
 (kept in the database, ledger.py), so a batch started in one can be finished in
 the other. export JOB writes one as a JSON file.
+
+kill -USR1 PID prints every thread's stack to stderr without stopping the run
+(Linux and macOS).
 """
 
 import argparse
+import faulthandler
 import os
 import signal
 import sys
@@ -636,6 +640,11 @@ def cmd_forget(a):
 
 
 def main():
+    # kill -USR1 <pid>: every thread's Python stack, printed to stderr, without
+    # stopping the run (README: "When it looks stuck or slow"). Windows has no
+    # SIGUSR1.
+    if hasattr(signal, "SIGUSR1"):
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
     p = argparse.ArgumentParser(prog="vidshrink.py", description=__doc__.split("\n\n")[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)

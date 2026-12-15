@@ -1172,6 +1172,26 @@ wizard's phone count and the copy itself all apply one rule
 Mounting the phone over MTP doesn't work well for this; see
 [VIDSHRINK_NOTES.md](VIDSHRINK_NOTES.md#phones-adb-not-mtp).
 
+### When it looks stuck or slow
+
+To see what the GUI or the CLI is doing at this moment, without stopping it:
+
+- **`kill -USR1 <pid>`** (Linux and macOS) prints every thread's Python stack
+  to the terminal the program was started from. Started from a desktop
+  launcher, there is no terminal to read it in, so start it from one.
+  The program goes on running. Find the pid with
+  `pgrep -f vidshrink_gui.py`.
+- **`py-spy`** (`pip install --user py-spy`) does more, from outside, with
+  nothing to set up in the program:
+  - `py-spy dump --pid <pid>` gives the same stacks;
+  - `py-spy top --pid <pid>` shows where the time goes, live;
+  - `py-spy record --pid <pid> -o profile.svg` writes a flame graph.
+
+  It also works on the photo worker processes (`imgshrink.py serve`), which
+  the signal does not cover.
+- **Not on Windows:** it has no `SIGUSR1`, so the signal is not set up there.
+  py-spy works there.
+
 ### Requirements
 
 - **Linux (Fedora)**:
