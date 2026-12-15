@@ -347,11 +347,19 @@ def import_json_batches(jobs_dir, load_json):
                 _applied.pop(job.id, None)
                 write_batch(job)
                 n += 1
+            else:
+                # Written by an older version after the import (a window left
+                # open): the database's copy stays; this file is kept beside.
+                _report(ValueError(f"{name}: this batch is already in the database; the file "
+                                   f"was kept in {done_dir}, not imported again"))
         except (OSError, ValueError, KeyError, sqlite3.Error) as e:
             _report(e)
             continue
         os.makedirs(done_dir, exist_ok=True)
-        os.replace(path, os.path.join(done_dir, name))
+        kept = os.path.join(done_dir, name)
+        if os.path.exists(kept):               # never overwrite a kept file
+            kept = os.path.join(done_dir, f"{name[:-5]}.{time.strftime('%Y%m%d-%H%M%S')}.json")
+        os.replace(path, kept)
     return n
 
 
