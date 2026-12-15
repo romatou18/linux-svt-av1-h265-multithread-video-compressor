@@ -1656,7 +1656,7 @@ PHONE_COPY_TIMEOUT_SECONDS = 600   # one file copied back from the phone during 
 
 
 def import_old_batches():
-    """Batches made before version 0.2 were JSON files in data_dir(): bring
+    """Batches made before version 0.1.1 were JSON files in data_dir(): bring
     them into the database once; their files move to data_dir()/imported/."""
     global _old_batches_imported
     if not _old_batches_imported:
@@ -1781,7 +1781,7 @@ class Job:
     @classmethod
     def load(cls, ref):
         """A batch by id, from the database; a path to a JSON file (a batch
-        exported, or from before version 0.2) is read as it is."""
+        exported, or from before version 0.1.1) is read as it is."""
         if os.path.isfile(ref):
             with open(ref, encoding="utf-8") as f:
                 return cls(json.load(f))

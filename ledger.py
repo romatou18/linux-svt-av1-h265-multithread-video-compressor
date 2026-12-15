@@ -42,7 +42,7 @@ import time
 SCHEMA_VERSION = 3          # 2: files.scores (photo checks); 3: batches live here (record, position)
 BUSY_TIMEOUT_S = 5.0     # how long a write waits for another process's (GUI + CLI at once)
 FP_CHUNK = 64 * 1024
-BACKUP_BEFORE_STORE = ".before-0.2"   # the database's copy taken before batches moved in
+BACKUP_BEFORE_STORE = ".before-0.1.1"   # the database's copy taken before batches moved in
 
 _tls = threading.local()
 _lock = threading.Lock()

@@ -916,12 +916,12 @@ standard library only.
   save.
 - **The wizard and the command line share it**, so one can follow a batch the
   other is running.
-- **Batches made before version 0.2** (JSON files in the `jobs` folder) are
+- **Batches made before version 0.1.1** (JSON files in the `jobs` folder) are
   imported the first time the app starts. Their files move to `jobs/imported/`
   and are kept there. A batch file that an older version writes afterwards (a
   window left open) is kept there too, never imported over the database's
   copy. Before that first import, the database is copied beside
-  itself as `vidshrink.db.before-0.2`.
+  itself as `vidshrink.db.before-0.1.1`.
 - **`vidshrink.py export <batch> [FILE]`** writes a batch out as one JSON file,
   to read or keep. `Job.load` reads such a file back.
 - **Older versions (0.1) do not see batches made after the switch.**

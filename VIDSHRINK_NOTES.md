@@ -996,7 +996,7 @@ once per file.
 or walks the whole table. Changes are gathered and written as a batch, at most
 once a second, and flushed at the end.
 
-## Batches live in SQLite (version 0.2, 2026-12-15)
+## Batches live in SQLite (version 0.1.1, 2026-12-15)
 
 **Why.** A batch was one JSON file, rewritten whole at each save:
 - 9 MB for 8,700 photos;
@@ -1036,7 +1036,7 @@ reboot.
 - At first start, each `jobs/*.json` not yet in the database is imported, and
   the file moves to `jobs/imported/` (`ledger.import_json_batches`).
 - The first time a version 2 database is opened, it is copied with SQLite's
-  backup call to `vidshrink.db.before-0.2`, then its tables gain the new
+  backup call to `vidshrink.db.before-0.1.1`, then its tables gain the new
   columns.
 - `vidshrink.py export <batch> [FILE]` writes a batch out as JSON, and
   `Job.load(path)` reads such a file.
