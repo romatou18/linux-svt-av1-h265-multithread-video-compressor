@@ -158,11 +158,15 @@ def data_dir():
 
 
 def atomic_write_json(path, obj):
+    # json.dumps builds the text in one go with the C encoder; json.dump(f)
+    # writes piece by piece in pure Python: the same file, 6x slower (a batch of
+    # 8,700 photos: 120 ms against 700 ms).
+    text = json.dumps(obj, indent=1)
     d = os.path.dirname(path)
     fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-", suffix=".json")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(obj, f, indent=1)
+            f.write(text)
         os.replace(tmp, path)
     except BaseException:
         if os.path.exists(tmp):
@@ -1645,9 +1649,20 @@ class Job:
     """One batch. Persisted as JSON in data_dir(); outputs staged under
     <source>/.vidshrink/<id>/ (same filesystem, so 'replace' is a rename)."""
 
+    # A batch saved by the photo stage is written at most this often, and its
+    # saves take at most this share of the time (a big batch's file takes longer
+    # to write, so it is written less often).
+    SAVE_EVERY_SECONDS = 1.0
+    SAVE_SHARE_AT_MOST = 0.1
+
     def __init__(self, data):
         self.data = data
         self.lock = threading.RLock()
+        self._changed = set()       # rels changed since the last save (history rows to write)
+        self._dirty = False         # changes not written yet
+        self._timer = None          # the pending background save
+        self._saved_at = 0.0        # time.monotonic() of the last save
+        self._save_seconds = 0.0    # how long it took
 
     # ---- construction / persistence
     @classmethod
@@ -1688,34 +1703,59 @@ class Job:
     def settings(self):
         return self.data["settings"]
 
-    def save(self):
+    def mark_changed(self, it):
+        """it changed: its history row is written at the next save."""
         with self.lock:
+            self._changed.add(it["rel"])
+            self._dirty = True
+
+    def save(self, only_changed=False):
+        """Write the batch file and its history rows now. only_changed: the
+        rows of the items marked changed (mark_changed) and no others; else
+        every row is compared (explicit saves change items directly)."""
+        with self.lock:
+            t0 = time.monotonic()
             atomic_write_json(self.path, self.data)
-            ledger.sync(self)              # the history database follows the JSON
+            changed, self._changed = self._changed, set()
+            # The history database follows the JSON.
+            ledger.sync(self, only=changed if only_changed else None)
             self._saved_at = time.monotonic()
+            self._save_seconds = self._saved_at - t0
             self._dirty = False
 
-    def save_soon(self, delay=1.0):
-        """save(), at most once a `delay`: a photo batch finishes several files
-        a second, and each save rewrites the whole JSON. A timer writes what
-        is left; flush() forces it. A crash loses at most `delay` of results:
-        those files are simply encoded again."""
+    def save_soon(self):
+        """Save within about a second, from a background timer: never in the
+        caller's thread. A photo batch finishes several files a second; the
+        photo slots must not wait for the disk (a batch of 8,700 photos took
+        1-2 s per save while every slot waited, so the photo workers stood
+        idle half the time). Saves are spaced SAVE_EVERY_SECONDS at least, and
+        more for a big batch so that they take at most SAVE_SHARE_AT_MOST of
+        the time. A crash loses at most that much of results: those files are
+        simply encoded again. flush() saves at once."""
         with self.lock:
-            if time.monotonic() - getattr(self, "_saved_at", 0) >= delay:
-                return self.save()
             self._dirty = True
-            if getattr(self, "_timer", None) is None:
-                self._timer = threading.Timer(delay, self.flush)
-                self._timer.daemon = True
-                self._timer.start()
+            if self._timer is not None:
+                return
+            spacing = max(self.SAVE_EVERY_SECONDS, self._save_seconds / self.SAVE_SHARE_AT_MOST)
+            wait = max(0.0, self._saved_at + spacing - time.monotonic())
+            self._timer = threading.Timer(wait, self._save_from_timer)
+            self._timer.daemon = True
+            self._timer.start()
+
+    def _save_from_timer(self):
+        with self.lock:
+            self._timer = None
+            if self._dirty:
+                self.save(only_changed=True)
 
     def flush(self):
+        """Write now whatever save_soon() was holding back."""
         with self.lock:
-            t, self._timer = getattr(self, "_timer", None), None
-            if t is not None:
-                t.cancel()
-            if getattr(self, "_dirty", False):
-                self.save()
+            timer, self._timer = self._timer, None
+            if timer is not None:
+                timer.cancel()
+            if self._dirty:
+                self.save(only_changed=True)
 
     @classmethod
     def load(cls, jid_or_path):
@@ -2219,11 +2259,17 @@ class Runner:
 
     def _set(self, it, save=True, **kw):
         """Change an item under the job lock: two workers save the same JSON.
-        Photos finish several a second: their saves are coalesced (save_soon)."""
+        Photos finish several a second: their saves are coalesced and done in
+        the background (save_soon), so a photo slot goes straight on to its next
+        photo. A video's is written at once (minutes of encoding behind it)."""
         with self.job.lock:
             it.update(kw)
-            if save:
-                (self.job.save_soon if is_photo(it) else self.job.save)()
+            self.job.mark_changed(it)
+        if save:
+            if is_photo(it):
+                self.job.save_soon()
+            else:
+                self.job.save(only_changed=True)
 
     def _encode(self, it, slot):
         job = self.job

@@ -749,9 +749,11 @@ before anything is replaced. The defaults were measured on this library; see
      ("SSIM 0.971 · texture 96%") or "identical pixels". A photo that must stay as it is, or whose result
      saved too little, is **left as it is**, with the reason: nothing is
      staged for it. Pause and Stop act on photo workers too (Stop kills the
-     photos in progress; they start over next time). A batch's file is
-     saved at most once a second during the photo stage, so a crash can
-     redo up to a second's worth of photos.
+     photos in progress; they start over next time). A batch's file is saved
+     in the background during the photo stage, at most once a second (a very
+     large batch less often: saving takes at most a tenth of the time), so the
+     photo workers never wait for the disk and a crash can redo only the last
+     moments' photos.
    - **Quality check (VMAF)** has three modes, also switchable while the
      batch runs (from the next file):
      - **Every file** (default): each result is scored against its original,

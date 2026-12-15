@@ -200,14 +200,17 @@ def _batch_row(job):
 
 
 @safe
-def sync(job):
+def sync(job, only=None):
     """Bring the batch row, the changed file rows and the handled rows in line
-    with the job. Called by Job.save()."""
+    with the job. Called by Job.save(). only: the rels that may have changed
+    (the photo stage saves several times a second; building every row of a
+    batch of 8,700 photos took up to 0.3 s); None compares every item."""
     c = connect()
-    rows = {it["rel"]: _item_row(job, it) for it in job.items}
     seen = _synced.setdefault(job.id, {})
+    items = job.items if only is None or not seen else [it for it in job.items if it["rel"] in only]
+    rows = {it["rel"]: _item_row(job, it) for it in items}
     changed = [r for rel, r in rows.items() if seen.get(rel) != r]
-    new_applied = [it for it in job.items if it.get("applied")
+    new_applied = [it for it in items if it.get("applied")
                    and (seen.get(it["rel"]) or (None,) * (APPLIED + 1))[APPLIED] != it["applied"]]
     stamp = now()
     c.execute("BEGIN")

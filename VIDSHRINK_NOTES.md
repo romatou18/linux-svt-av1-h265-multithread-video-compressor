@@ -888,3 +888,54 @@ once" offers 1 to `core.MAX_PARALLEL`; the custom quality box takes each
 encoder's own range (`core.quality_max`); `vidshrink.py new --help` groups
 the options as videos and photos; `phonesync.py pull` takes `--min-size` and
 `--photo-min-size` like the rest (it had `--min-mb` and `--photo-min-kb`).
+
+## Photo workers stood idle half the time (fixed 2026-12-15)
+
+**Seen.** In htop, the photo workers of a big batch worked together, paused
+together, then started again together.
+
+**Measured** on the user's running batch, 12 workers, CPU time of each worker
+and its encoders sampled every 100 ms for 60 s: each worker was busy 42% of the
+time, and in 46% of the samples nine workers in ten were idle at once. The idle
+spells came in waves: 3-4 s all busy, then one by one idle, then 3-4 s all idle.
+
+**Why.** Each photo slot (a thread of the main process, one worker process each)
+reports a finished photo and takes the next one through `Runner._set`, under the
+batch's lock. About once a second, the slot that came along wrote the whole
+batch file and synced every history row while holding that lock. On a batch of
+8,717 photos that took 0.9-1.9 s: `json.dump(f, indent=1)` writes piece by piece
+in pure Python (~0.7-1.3 s for 9 MB), and `ledger.sync` rebuilt all 8,717 rows
+(0.15-0.34 s). So the lock was held about half the time; every slot that finished
+a photo meanwhile waited, and the slots fell into step behind it (a convoy).
+
+The photo work itself already ran in separate processes, so the GIL was not the
+cause, and a free-threaded Python would not have helped: the slots waited for a
+lock, and for the disk.
+
+**Fix.**
+- The batch file is built with `json.dumps` (the C encoder) and written in one
+  go: the same file, about 6x faster (120 ms for 9 MB).
+- A photo slot never saves: `Job.save_soon()` only arms a background timer.
+- Saves are spaced at least 1 s apart, and more for a big batch, so that they
+  take at most a tenth of the time (`Job.SAVE_EVERY_SECONDS`,
+  `SAVE_SHARE_AT_MOST`).
+- The history database gets only the rows of the photos that changed
+  (`Job.mark_changed`, `ledger.sync(only=...)`). An explicit `Job.save()`
+  still compares every row.
+
+**After**, same batch, 4 workers, 60 s, the user's own batch running alongside:
+
+| | before | after |
+|---|---|---|
+| worker busy share | 0.71 | 0.88 |
+| samples with half the workers or more idle | 13% | 0% |
+| photos finished a second | 0.98 | 1.20 |
+
+The remaining idle share is the worker's own waiting (exiftool, file writes)
+and the other batch on the same CPUs.
+
+**Next.** Each save still rewrites the whole batch (~120 ms for 8,700 photos,
+growing with the batch). A binary format only divides that by 3-6 (pickle
+81 ms, marshal 43 ms, measured); writing only what changed (an append-only
+change journal replayed on load, or the batch's live state in SQLite) makes it
+constant. Planned with the configuration work.
