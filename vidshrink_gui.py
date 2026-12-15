@@ -3099,6 +3099,12 @@ class EncodePage(Page):
             self._batch_line()
             lbl.setText(f"{e['rel']} — {e['fraction'] * 100:.0f}% · "
                         f"{e.get('fps') or '?'} fps · {e['speed']:.2f}× real time")
+        elif t == "dropped_copies":
+            by_rel = {x["rel"]: x for x in self.win.job.items}
+            for rel in e["rels"]:
+                if rel in by_rel and rel in self.rows:
+                    self.update_row(by_rel[rel])
+            self.say(f"{len(e['rels'])} file(s) left as they are: {e['why']}.")
         elif t == "item_held":
             if it:
                 self.update_row(it)

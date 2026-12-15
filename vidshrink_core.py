@@ -1648,6 +1648,11 @@ def describe_settings(s, job=None):
     return "; ".join(parts)
 
 
+SOURCE_GONE = "source file is gone"
+DROPPED_COPY = ("its copy on this computer was dropped once the batch was done with it (the "
+                "original is on the phone): copy it again from the phone to redo it")
+
+
 def import_old_batches():
     """Batches made before version 0.2 were JSON files in data_dir(): bring
     them into the database once; their files move to data_dir()/imported/."""
@@ -1887,6 +1892,20 @@ class Job:
             except OSError:
                 pass
         ledger.mark_deleted(self.id)       # no longer listed; its history stays
+
+    def dropped_local_copies(self):
+        """The rels of this phone batch's files whose copy on this computer was
+        dropped on purpose (sent back to the phone, or left as it is, then
+        deleted here: the phone copy's manifest says local: False) and is not
+        here now. One read of the manifest; empty for a computer batch."""
+        if not self.data.get("phone"):
+            return set()
+        import phonesync                       # lazy: phonesync imports this module
+        man = phonesync.load_manifest(self.data["source_root"]) or {}
+        files = man.get("files") or {}
+        return {it["rel"] for it in self.items if not it["applied"]
+                and (files.get(it["rel"]) or {}).get("local") is False
+                and not os.path.exists(self.src_path(it))}
 
     # ---- paths & stats
     def src_path(self, it):
@@ -2174,6 +2193,7 @@ class Runner:
     def _run(self):
         job = self.job
         job.recover()
+        self._leave_dropped_copies()
         for it in hold_unplayable(job):
             self.on_event({"type": "item_held", "rel": it["rel"], "why": it["flag"]})
         todo = [it for it in job.items if it["status"] == "pending" and not it["applied"]]
@@ -2203,6 +2223,26 @@ class Runner:
         stopped = self._stop.is_set()
         self.on_event({"type": "stopped" if stopped else "finished",
                        "counts": job.counts()})
+
+    def _leave_dropped_copies(self):
+        """A phone batch's files whose copy here was dropped (after Apply, or once
+        left as they are) cannot be encoded until copied back from the phone.
+        Waiting ones, and those that failed for it, are left as they are with
+        the reason (DROPPED_COPY), instead of failing one by one. Happens after
+        "Change format" re-queued them."""
+        job = self.job
+        dropped = job.dropped_local_copies()
+        left = []
+        with job.lock:
+            for it in job.items:
+                if it["rel"] in dropped and (it["status"] == "pending" or (
+                        it["status"] == "failed" and it.get("error") == SOURCE_GONE)):
+                    it.update(status="skipped", keep=DROPPED_COPY, error=None)
+                    job.mark_changed(it)
+                    left.append(it["rel"])
+        if left:
+            job.save(only_changed=True)
+            self.on_event({"type": "dropped_copies", "rels": left, "why": DROPPED_COPY})
 
     @staticmethod
     def _work(it):
@@ -2295,7 +2335,7 @@ class Runner:
         job = self.job
         src = job.src_path(it)
         if not os.path.exists(src):
-            return self._fail(it, "source file is gone", slot)
+            return self._fail(it, SOURCE_GONE, slot)
         st = os.stat(src)
         if st.st_size != it["size"] or abs(st.st_mtime - it["mtime"]) > MTIME_SLACK:
             fresh = probe(src, job.data["source_root"])     # changed since analysis
@@ -2524,7 +2564,7 @@ class Runner:
         job = self.job
         src = job.src_path(it)
         if not os.path.exists(src):
-            return self._fail(it, "source file is gone", slot)
+            return self._fail(it, SOURCE_GONE, slot)
         st = os.stat(src)
         if st.st_size != it["size"] or abs(st.st_mtime - it["mtime"]) > MTIME_SLACK:
             fresh, why = probe_image(src, job.data["source_root"])   # changed since analysis

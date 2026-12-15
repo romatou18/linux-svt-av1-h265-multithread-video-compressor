@@ -1075,6 +1075,10 @@ Local copies are cleaned up as you go:
 - Once a file is safely on the phone, its working copy on the PC is deleted,
   and so is the untouched copy of an original you kept. What did not reach the
   phone stays until it is sent.
+- **Change format** may queue such a file again (new photo settings judge every
+  photo again). Its copy here is gone, so the next run leaves it as it is,
+  saying why ("its copy on this computer was dropped…"), instead of failing it
+  with "source file is gone". Files missing for any other reason still fail.
 - Deleting a batch deletes its local copy too, unless another batch uses it.
   It warns first if results applied here never reached the phone.
 - Every local copy is recorded when copying starts, in

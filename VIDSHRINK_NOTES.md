@@ -1060,3 +1060,31 @@ before the kill. The batch file of version 0.1 took 120 ms–1.9 s per save, and
 grew with the batch.
 
 **Cost.** Version 0.1 does not see batches made after the switch.
+
+## Change format on a phone batch failed the files whose copies were dropped (fixed 2026-12-15)
+
+**Seen.** On the user's batch (6,469 photos), "Change format" (Balanced →
+High, with "redo the files done") was followed by hundreds of instant failures
+saying "source file is gone". They looked like a 10× speed-up.
+
+**Why.**
+- After Apply on a phone batch, the local copies the batch is done with are
+  deleted: results sent back, originals kept, and photos left as they are. The
+  phone copy's manifest marks each one `local: False`.
+- A change of photo settings re-queues every photo left as it is, since the
+  new settings may judge it differently.
+- 1,044 of them no longer had a copy here, so each failed at once.
+
+Nothing was lost: their originals are on the phone. Measured on the same run,
+the real encodes were ~2.3× faster than in the morning (each worker busy 96–101%
+against 42%), which is the dispatch fix.
+
+**Fix.** At the start of a run, `Runner._leave_dropped_copies` reads the
+manifest once (`Job.dropped_local_copies`). Waiting files whose copy was
+dropped, and those that failed with "source file is gone" for that reason, are
+then left as they are with the reason (`DROPPED_COPY`), in one save. One
+`dropped_copies` event tells the GUI and the CLI how many. A file missing for
+any other reason still fails as before.
+
+**Next.** Copy such files back from the phone during the run, so that they
+really are judged again under the new settings.

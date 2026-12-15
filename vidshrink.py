@@ -337,6 +337,8 @@ def run_job(job, workers=None, threads=None):
         elif t == "item_held":
             flight.pop(slot, None)
             say(f"   {e['rel']}: HELD, not encoded: {e['why']}", True)
+        elif t == "dropped_copies":
+            say(f"{len(e['rels'])} file(s) left as they are: {e['why']}.", True)
         elif t in ("stopped", "finished"):
             c = e["counts"]
             say(f"{t}: {c['done']} done, {c['failed']} failed, {c['pending']} pending,"
