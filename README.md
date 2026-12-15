@@ -753,6 +753,11 @@ before anything is replaced. The defaults were measured on this library; see
      the batch is saved in the background, at most once a second, so the
      photo workers never wait for the disk and a crash can redo only the last
      moments' photos.
+   - **What updates when.** The file rows, bars and log follow every step.
+     The buttons (**Review ▸**, **Retry failed**, **Choose for held files…**)
+     and their counts follow the files at most every 2 seconds. A click on
+     Start, Pause, Resume, Stop or Change format… updates them at once. So the
+     window stays light whatever the size of the batch.
    - **Quality check (VMAF)** has three modes, also switchable while the
      batch runs (from the next file):
      - **Every file** (default): each result is scored against its original,

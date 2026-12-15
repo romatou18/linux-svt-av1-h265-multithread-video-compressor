@@ -691,6 +691,7 @@ UNITS = {"KB": 1 << 10, "MB": 1 << 20, "GB": 1 << 30}
 BAR_SCALE = 1000           # progress bars count in thousandths (QProgressBar takes ints)
 LISTING_CACHE_S = 600      # a phone folder's file list is reused this long (Refresh: read again)
 COLUMN_FIT_EVERY_SECONDS = 1.0   # tables size their columns to their contents at most this often
+BUTTONS_REFRESH_EVERY_SECONDS = 2.0   # during a run, the Encode page's buttons follow the files at most this often
 NAME_COLUMN_AT_LEAST_PIXELS = 200   # a table's file name column is never narrower to start with
 
 
@@ -2703,6 +2704,15 @@ class EncodePage(Page):
     step = 5
     next_text = "Review  ▸"
     COLS = ["File", "Status", "Original", "New", "Saved", "Quality", "Time"]
+    # During a run, the rows, bars and log follow every event. The buttons (Review ▸,
+    # Retry failed, Choose for held files…) and their counts follow the files at
+    # most every BUTTONS_REFRESH_EVERY_SECONDS: after the events that change a
+    # file's status, never on progress ticks (dozens a second). The run's own
+    # changes of state, and the clicks (Start, Pause, Resume, Stop, Change
+    # format…), refresh them at once.
+    FILE_STATUS_EVENTS = frozenset({"item_done", "item_failed", "item_kept", "item_held",
+                                    "dropped_copies"})
+    RUN_STATE_EVENTS = frozenset({"start", "paused", "resumed", "stopped", "finished"})
 
     def __init__(self, win):
         super().__init__(win)
@@ -2784,6 +2794,13 @@ class EncodePage(Page):
         self.log.setMaximumHeight(110)
         lay.addWidget(self.log)
         self.rows = {}
+        # Files done or applied, for Review ▸: counted in full by refresh_controls
+        # (entering the page, start, stop, pause, every few seconds of a run),
+        # kept up to date in between as files finish.
+        self._reviewable = None
+        self._buttons_timer = QtCore.QTimer(self)
+        self._buttons_timer.setSingleShot(True)
+        self._buttons_timer.timeout.connect(self._refresh_buttons)
 
     # ---- table
     def fill(self):
@@ -2887,9 +2904,23 @@ class EncodePage(Page):
         busy = f" · {len(self._flight)} in progress" if self._flight else ""
         self.overall_lbl.setText(f"{self._finished} of {self._of} finished{busy}{eta}")
 
+    def _refresh_buttons_soon(self):
+        """After a file's status changed: buttons and counts in at most
+        BUTTONS_REFRESH_EVERY_SECONDS, once for all the files that finish
+        meanwhile."""
+        if not self._buttons_timer.isActive():
+            self._buttons_timer.start(int(BUTTONS_REFRESH_EVERY_SECONDS * 1000))
+
+    def _refresh_buttons(self):
+        self._buttons_timer.stop()
+        if self.win.job:
+            self.refresh_controls()
+            self.win.update_nav()
+
     def refresh_controls(self):
         job = self.win.job
         c = job.counts()
+        self._reviewable = c["done"] + c["applied"]
         busy_pid = job.lock_holder() if not self.running() else None
         elsewhere = busy_pid is not None and busy_pid != os.getpid()
         self.banner.setVisible(elsewhere)
@@ -3031,7 +3062,7 @@ class EncodePage(Page):
     def on_event(self, e):
         t = e["type"]
         job = self.win.job
-        it = next((x for x in job.items if x["rel"] == e.get("rel")), None)
+        it = job.item(e["rel"]) if "rel" in e else None
         slot = e.get("slot") or 0
         name, bar, lbl = self.slots[min(slot, len(self.slots) - 1)]
         if t == "start":
@@ -3102,10 +3133,10 @@ class EncodePage(Page):
             lbl.setText(f"{e['rel']} — {e['fraction'] * 100:.0f}% · "
                         f"{e.get('fps') or '?'} fps · {e['speed']:.2f}× real time")
         elif t == "dropped_copies":
-            by_rel = {x["rel"]: x for x in self.win.job.items}
             for rel in e["rels"]:
-                if rel in by_rel and rel in self.rows:
-                    self.update_row(by_rel[rel])
+                x = job.item(rel)
+                if x is not None:
+                    self.update_row(x)
             self.say(f"{len(e['rels'])} file(s) left as they are: {e['why']}.")
         elif t == "item_held":
             if it:
@@ -3117,7 +3148,6 @@ class EncodePage(Page):
                 lbl.setText(f"{e['rel']} — waiting for your choice")
             self.say(f"   ⏸ {e['rel']}: not encoded — {e['why']}. Waiting for your choice "
                      "(“Choose for held files…”).")
-            self.refresh_controls()
         elif t == "retry":
             self.say(f"   {e['rel']}: q{e['q']} only got it to {core.human(e['out_size'])} of "
                      f"{core.human(e['size'])} — retrying with q{e['next_q']}, kept only if "
@@ -3138,6 +3168,8 @@ class EncodePage(Page):
             self._finished += 1
             self._batch_line()
             if t == "item_done":
+                if self._reviewable is not None:
+                    self._reviewable += 1
                 pct = core.saved_pct(e["size"], e["out_size"])
                 q = (", identical pixels" if e.get("exact") else
                      ", " + core.quality_text(e) if e.get("ssim") is not None else
@@ -3152,17 +3184,24 @@ class EncodePage(Page):
                 self.say(f"   {e['rel']}: FAILED: {e['error']}")
         elif t in ("paused", "resumed"):
             self.say("Paused." if t == "paused" else "Resumed.")
-            self.refresh_controls()
         elif t in ("stopped", "finished"):
             self.say("Stopped. Resume any time." if t == "stopped" else "Batch finished.")
             self._flight, self._eta = {}, None
+            self._reviewable = None               # counted again below, in full
             for x in job.items:
                 self.update_row(x)
-        self.win.update_nav()
+        if t in self.RUN_STATE_EVENTS:
+            self._refresh_buttons()
+        elif t in self.FILE_STATUS_EVENTS:
+            self._refresh_buttons_soon()
 
     def can_next(self):
-        c = self.win.job.counts() if self.win.job else {}
-        return bool(c.get("done") or c.get("applied"))
+        if not self.win.job:
+            return False
+        if self._reviewable is None:
+            c = self.win.job.counts()
+            self._reviewable = c["done"] + c["applied"]
+        return self._reviewable > 0
 
     def on_next(self):
         self.win.go(self.win.p_review)
@@ -3423,7 +3462,7 @@ class ReviewPage(Page):
         if not idx.isValid():
             return None
         rel = self.model.item(self.proxy.mapToSource(idx).row(), 0).data(Qt.ItemDataRole.UserRole)
-        return next((it for it in self.win.job.items if it["rel"] == rel), None)
+        return self.win.job.item(rel)
 
     def decide(self, key):
         changed = False

@@ -1123,3 +1123,40 @@ while the program was slow. Two ways to do this now:
   `py-spy dump --nonblocking` showed each photo slot thread waiting in
   `Worker.run` while its worker process does the encode. This is the
   intended shape since the dispatch fix.
+
+## The Encode page recounted the whole batch on every progress tick (fixed 2026-12-15)
+
+**Seen.** py-spy watched the GUI for 20 s during the user's run (6,469
+photos, 11 workers). The workers stayed at 94–98% busy, but the window's main
+thread was busy 60% of the time:
+
+| share | what |
+|---|---|
+| 27% | `EncodePage.on_event` → `Window.update_nav` → `can_next` → `Job.counts()`, a pass over every file (4 ms) on every event, about 65 a second, mostly progress ticks, only to know whether Review ▸ is enabled |
+| 19% | Qt drawing |
+| 7% | column fits, once a second |
+| 5% | finding the event's file by a search of every file |
+
+It never slowed the encodes, which run in worker processes. But its cost grew
+with the batch: at about 20,000 photos the window would be busy all the time.
+
+**Fix.**
+- **`Job.item(rel)`** finds a file through an index built once. The Encode
+  page and the Review page's current row use it.
+- **Buttons follow the files at most every 2 s**
+  (`BUTTONS_REFRESH_EVERY_SECONDS`). This covers Review ▸, Retry failed and
+  Choose for held files…, with their counts in one full count each time.
+  - Only file status events count, never progress ticks.
+  - Run state events (start, pause, resume, stop, finish) and clicks refresh
+    them at once.
+- **Review ▸ is kept up to date in between:** a count of the files done,
+  incremented as each one finishes.
+
+**Measured** by replaying a run's events (300 files × 8 events) into an
+offscreen Encode page holding 6,469 files:
+- a progress tick went from 3.37 ms to 0.02 ms;
+- the other events went from 4.00 to 0.31 ms;
+- `Job.counts()` calls went from 2,400 to none.
+
+Review ▸ still came on within 2 s of the first file done, and stayed off when
+files only failed.

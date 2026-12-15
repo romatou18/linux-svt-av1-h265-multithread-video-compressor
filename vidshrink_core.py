@@ -1685,6 +1685,7 @@ class Job:
         self._timer = None          # the pending background save
         self._saved_at = 0.0        # time.monotonic() of the last save
         self._save_seconds = 0.0    # how long it took
+        self._by_rel = None         # item(): rel -> file, built on first use
 
     # ---- construction / persistence
     @classmethod
@@ -1716,6 +1717,16 @@ class Job:
     @property
     def items(self):
         return self.data["items"]
+
+    def item(self, rel):
+        """The file with this rel, or None. Through an index built on first use,
+        not a search of every file: the GUI looks a file up on each of the many
+        events of a run. A batch's list of files never changes once it exists;
+        the index is rebuilt if it ever does."""
+        idx = self._by_rel
+        if idx is None or idx[0] is not self.data["items"] or len(idx[1]) != len(self.data["items"]):
+            idx = self._by_rel = (self.data["items"], {it["rel"]: it for it in self.data["items"]})
+        return idx[1].get(rel)
 
     @property
     def settings(self):
